@@ -90,6 +90,29 @@ class ToolsIntegrationTest : HeavyPlatformTestCase() {
         assertTrue(again.text, again.text.contains("unverändert seit Tool-Aufruf #1"))
     }
 
+    fun testAskUserWaitsForAnswerAndSkip() = runBlocking {
+        val json = """{"questions":[{"question":"Welche DB?","header":"Datenbank","multiSelect":false,
+            "options":[{"label":"MySQL","description":"a"},{"label":"Postgres","description":"b"}]}]}"""
+        val input = kotlinx.serialization.json.Json.parseToJsonElement(json) as JsonObject
+        var asked = 0
+        val answering = ctx().let {
+            ToolContext(it.project, it.sandbox, it.changes, 1, "t", it.settings, it.readCache, 1, it.confirm, askUser = { q ->
+                asked = q.size
+                oo.assistant.chat.QuestionResponse.Answered(listOf(oo.assistant.chat.QuestionAnswer(emptyList(), "SQLite")))
+            })
+        }
+        val result = oo.assistant.tools.AskUserTool().execute(answering, input)
+        assertEquals(1, asked)
+        assertEquals("beantwortet", result.summary)
+        assertTrue(result.text, result.text.contains("A1: custom answer: SQLite"))
+
+        val skipping = ctx().let {
+            ToolContext(it.project, it.sandbox, it.changes, 1, "t", it.settings, it.readCache, 2, it.confirm, askUser = { oo.assistant.chat.QuestionResponse.Skipped })
+        }
+        assertEquals("übersprungen", oo.assistant.tools.AskUserTool().execute(skipping, input).summary)
+        assertTrue(oo.assistant.tools.ToolRegistry.tools(project).any { it.name == "ask_user" })
+    }
+
     fun testReadSymbol() = runBlocking {
         val result = ReadSymbolTool().execute(ctx(), args("path" to "src/Invoice.php", "symbol" to "Invoice::method42"))
         assertFalse(result.text, result.isError)

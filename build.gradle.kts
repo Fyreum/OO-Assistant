@@ -67,5 +67,7 @@ tasks {
     test {
         useJUnit()
         timeout.set(Duration.ofMinutes(10))
+        // UI-Vorschau (ChatPreviewTest) braucht echte Fenster-Peers für Editor-Komponenten
+        if (System.getenv("OO_UI_PREVIEW") != null) systemProperty("java.awt.headless", "false")
     }
 }

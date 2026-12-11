@@ -41,6 +41,7 @@ object ToolRegistry {
         GetProblemsTool(), GetOpenEditorsTool(),
         EditFileTool(), ReplaceSymbolTool(), InsertCodeTool(), WriteFileTool(), DeleteFileTool(), MoveFileTool(),
         RenameSymbolTool(), ReformatCodeTool(),
+        AskUserTool(),
     )
 
     fun tools(project: Project): List<AgentTool> {

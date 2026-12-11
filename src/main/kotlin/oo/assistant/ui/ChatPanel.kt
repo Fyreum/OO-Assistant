@@ -6,6 +6,7 @@ import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.options.ShowSettingsUtil
@@ -19,9 +20,8 @@ import com.intellij.ui.JBColor
 import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
-import com.intellij.util.ui.JBFont
+import com.intellij.ui.components.panels.HorizontalLayout
 import com.intellij.util.ui.JBUI
-import com.intellij.util.ui.UIUtil
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,19 +37,20 @@ import oo.assistant.chat.ChatService
 import oo.assistant.chat.ConversationSummary
 import oo.assistant.chat.EditorContext
 import oo.assistant.chat.Role
+import oo.assistant.chat.UserQuestions
+import oo.assistant.tools.AskUserTool
 import oo.assistant.llm.ModelCatalog
 import oo.assistant.llm.StreamAccumulator
 import oo.assistant.llm.ToolCall
 import oo.assistant.sandbox.ProjectSandbox
 import oo.assistant.settings.AssistantSettings
+import oo.assistant.settings.AssistantSettingsListener
 import oo.assistant.settings.CredentialsStore
 import oo.assistant.tools.ToolRegistry
 import oo.assistant.tools.ToolResult
 import java.awt.BorderLayout
-import java.awt.FlowLayout
 import java.text.SimpleDateFormat
 import java.util.Date
-import javax.swing.JButton
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 import javax.swing.Timer
@@ -60,47 +61,72 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private val changes = ChangeTracker.get(project)
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
 
-    private val messages = ScrollablePanel(StackLayout(JBUI.scale(10))).apply {
-        border = JBUI.Borders.empty(10)
-        background = UIUtil.getListBackground()
+    private val messages = ScrollablePanel(StackLayout(JBUI.scale(ChatTheme.GAP))).apply {
+        border = JBUI.Borders.empty(ChatTheme.OUTER)
+        background = ChatTheme.background
     }
     private val scroll = JBScrollPane(messages).apply {
         border = JBUI.Borders.empty()
         verticalScrollBar.unitIncrement = JBUI.scale(16)
+        viewport.background = ChatTheme.background
     }
-    private val titleLabel = JBLabel().apply { font = JBFont.label().asBold(); border = JBUI.Borders.empty(0, 8) }
-    private val composer = ComposerPanel(project, onSend = { send(null) }, onStop = { service.stop() })
-    private val reviewBanner = JPanel(BorderLayout()).apply {
+    private val titleLabel = JBLabel().apply { border = JBUI.Borders.emptyLeft(ChatTheme.OUTER) }
+    private val composer = ComposerPanel(
+        project,
+        onSend = { send(null) },
+        onStop = { service.stop() },
+        onModeChanged = { service.setMode(it) },
+        onModelChanged = { selectModel(it) },
+    )
+    private val reviewBanner = RoundedPanel(BorderLayout(JBUI.scale(8), 0), ChatTheme.RADIUS, JBColor(0xFFF4D6, 0x3B3626)).apply {
+        border = JBUI.Borders.empty(ChatTheme.PAD_V - 2, ChatTheme.PAD_H, ChatTheme.PAD_V - 2, ChatTheme.PAD_V - 2)
+    }
+    private val reviewHolder = JPanel(BorderLayout()).apply {
+        isOpaque = false
         isVisible = false
-        background = JBColor(0xFFF8E1, 0x3D3A2A)
-        border = JBUI.Borders.compound(JBUI.Borders.customLineTop(JBColor.border()), JBUI.Borders.empty(4, 8))
+        border = JBUI.Borders.empty(ChatTheme.PAD_V, ChatTheme.OUTER, 0, ChatTheme.OUTER)
+        add(reviewBanner, BorderLayout.CENTER)
     }
 
     private var streamingView: AssistantMessageView? = null
     private var pendingStreamText: String? = null
-    private val toolOwners = HashMap<String, AssistantMessageView>()
+    private val toolOwners = HashMap<String, ToolGroupView>()
+    private val questionLogs = HashMap<String, QuestionLogView>()
     private val streamTimer = Timer(70) { flushStream() }.apply { isRepeats = false }
 
     init {
         Disposer.register(parent, this)
+        background = ChatTheme.background
         add(createHeader(), BorderLayout.NORTH)
         add(scroll, BorderLayout.CENTER)
         add(JPanel(BorderLayout()).apply {
-            add(reviewBanner, BorderLayout.NORTH)
+            background = ChatTheme.background
+            border = JBUI.Borders.customLineTop(ChatTheme.cardBorder)
+            add(reviewHolder, BorderLayout.NORTH)
             add(composer, BorderLayout.CENTER)
         }, BorderLayout.SOUTH)
 
-        composer.modeCombo.addActionListener { composer.modeCombo.item?.let { service.setMode(it) } }
-        composer.modelCombo.addActionListener {
-            (composer.modelCombo.editor.item as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { service.setModel(it) }
-        }
+        titleLabel.font = ChatTheme.boldFont()
+        composer.trackActiveFile(this)
         service.addListener(this) { onEvent(it) }
+        ApplicationManager.getApplication().messageBus.connect(this).subscribe(AssistantSettingsListener.TOPIC, AssistantSettingsListener {
+            titleLabel.font = ChatTheme.boldFont()
+            composer.applyFonts()
+            renderConversation()
+            updateReviewBanner()
+        })
         changes.addListener(this) { SwingUtilities.invokeLater { updateReviewBanner() } }
 
         renderConversation()
         loadModels()
         updateReviewBanner()
         composer.setRunning(service.isRunning)
+        service.pendingQuestion?.let { showQuestion(it) }
+    }
+
+    private fun showQuestion(pending: oo.assistant.chat.PendingQuestion) {
+        composer.showQuestion(pending) { response -> service.answerQuestion(pending.id, response) }
+        scrollToBottom(force = true)
     }
 
     // ------------------------------------------------------------------ Kopfzeile / Aktionen
@@ -121,7 +147,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         val toolbar = ActionManager.getInstance().createActionToolbar("OOAssistantChat", group, true)
         toolbar.targetComponent = this
         return JPanel(BorderLayout()).apply {
-            border = JBUI.Borders.customLineBottom(JBColor.border())
+            border = JBUI.Borders.customLineBottom(ChatTheme.cardBorder)
             add(titleLabel, BorderLayout.CENTER)
             add(toolbar.component, BorderLayout.EAST)
         }
@@ -181,16 +207,21 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         val text = override ?: composer.input.text
         val attachments = service.pendingAttachments
         if (text.isBlank() && attachments.isEmpty()) return
-        composer.modeCombo.item?.let { service.setMode(it) }
-        (composer.modelCombo.editor.item as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { service.setModel(it) }
-        val editorContext = if (composer.includeEditor.isSelected) editorContext() else null
+        service.setMode(composer.mode)
+        composer.model?.let { service.setModel(it) }
+        val editorContext = if (composer.includeActiveFile) editorContext() else null
         service.send(text, attachments, editorContext)
         if (override == null) composer.input.text = ""
         service.clearAttachments()
     }
 
+    private fun selectModel(model: String) {
+        service.setModel(model)
+        AssistantSettings.get().chatModel = model
+    }
+
     private fun implementPlan() {
-        composer.modeCombo.item = ChatMode.CODE
+        composer.mode = ChatMode.CODE
         service.setMode(ChatMode.CODE)
         send(Prompts.IMPLEMENT_PLAN)
     }
@@ -213,26 +244,25 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private fun renderConversation() {
         messages.removeAll()
         toolOwners.clear()
+        questionLogs.clear()
         streamingView = null
         val conv = service.current
         titleLabel.text = conv.title
-        composer.modeCombo.item = conv.mode
+        composer.mode = conv.mode
         val model = conv.model.ifBlank { AssistantSettings.get().chatModel.orEmpty() }
-        if (model.isNotBlank()) composer.modelCombo.editor.item = model
+        if (model.isNotBlank()) composer.model = model
         if (conv.messages.isEmpty()) messages.add(welcomeView())
         synchronized(conv) { conv.messages.toList() }.forEach { render(it, live = false) }
-        if (conv.compaction != null) {
-            // Hinweis bleibt über NOTICE-Nachrichten sichtbar
-        }
+        if (!service.isRunning) stopRunningViews()
         messages.revalidate()
         messages.repaint()
         scrollToBottom(force = true)
     }
 
-    private fun welcomeView(): JPanel = JPanel(StackLayout(JBUI.scale(4))).apply {
+    private fun welcomeView(): JPanel = JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER))).apply {
         isOpaque = false
-        border = JBUI.Borders.empty(20, 10)
-        add(JBLabel("OO-Assistant").apply { font = JBFont.h3().asBold() })
+        border = JBUI.Borders.empty(ChatTheme.OUTER, 0)
+        add(JBLabel("OO-Assistant").apply { font = ChatTheme.boldFont().deriveFont(ChatTheme.fontSize() * 1.3f) })
         val connection = CredentialsStore.cachedOrNull()
         val hint = if (connection == null || !connection.isComplete)
             "Bitte zuerst LiteLLM-URL und API-Key unter Einstellungen › Tools › OO-Assistant eintragen."
@@ -246,33 +276,74 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 if (messages.componentCount == 1 && messages.getComponent(0) !is UserMessageView && service.current.messages.size <= 2) {
                     messages.removeAll()
                 }
-                messages.add(UserMessageView(msg.display ?: msg.content.orEmpty(), msg.attachments.filter { !it.hidden }.map { it.label }, msg.mode))
+                messages.add(UserMessageView(project, msg.display ?: msg.content.orEmpty(), msg.attachments.filter { !it.hidden }, msg.mode))
             }
             Role.ASSISTANT -> {
                 val view = streamingView ?: AssistantMessageView(project) { implementPlan() }.also { messages.add(it) }
                 streamingView = null
                 pendingStreamText = null
                 view.finish(msg)
+                if (msg.content.isNullOrBlank()) messages.remove(view)
                 for (call in msg.toolCalls) {
-                    view.addToolCall(call, describe(call))
-                    toolOwners[call.id] = view
+                    // Rückfragen stehen einzeln im Verlauf (mit Antworten), alles andere wird gruppiert
+                    val questions = if (call.name == AskUserTool.NAME) args(call)?.let { runCatching { UserQuestions.parse(it) }.getOrNull() } else null
+                    if (questions != null) {
+                        questionLogs[call.id] = QuestionLogView(questions).also { messages.add(it) }
+                        continue
+                    }
+                    // Aufeinanderfolgende Tool-Aufrufe (auch über mehrere Antworten ohne Text) landen in einer Gruppe
+                    val group = messages.components.lastOrNull { it.isVisible } as? ToolGroupView
+                        ?: ToolGroupView().also { messages.add(it) }
+                    group.add(call, describe(call), toolIcon(call))
+                    toolOwners[call.id] = group
                 }
-                if (msg.content.isNullOrBlank() && msg.toolCalls.isEmpty()) messages.remove(view)
             }
             Role.TOOL -> {
-                val card = msg.toolCallId?.let { toolOwners[it]?.toolView(it) }
-                if (card != null && (!live || !card.hasResult)) card.setResult(ToolResult(msg.content.orEmpty(), msg.isError, null))
+                val id = msg.toolCallId
+                if (id != null) {
+                    val result = ToolResult(msg.content.orEmpty(), msg.isError, null)
+                    toolOwners[id]?.setResult(id, result, onlyIfMissing = live)
+                    questionLogs[id]?.setResult(result, onlyIfMissing = live)
+                }
             }
             Role.NOTICE -> messages.add(NoticeView(msg.content.orEmpty(), msg.isError))
         }
         messages.revalidate()
     }
 
+    private fun args(call: ToolCall): kotlinx.serialization.json.JsonObject? = try {
+        StreamAccumulator.json.parseToJsonElement(call.arguments) as? kotlinx.serialization.json.JsonObject
+    } catch (_: Exception) {
+        null
+    }
+
     private fun describe(call: ToolCall): String = try {
-        val args = StreamAccumulator.json.parseToJsonElement(call.arguments).let { it as kotlinx.serialization.json.JsonObject }
-        ToolRegistry.tools(project).firstOrNull { it.name == call.name }?.describeCall(args) ?: ""
+        args(call)?.let { a -> ToolRegistry.tools(project).firstOrNull { it.name == call.name }?.describeCall(a) } ?: ""
     } catch (_: Exception) {
         ""
+    }
+
+    /** Datei-Icon wie im Projektbaum, wenn sich der Aufruf auf eine Datei bezieht, sonst ein Icon je Tool-Art. */
+    private fun toolIcon(call: ToolCall): javax.swing.Icon {
+        val path = args(call)?.let { a -> listOf("path", "from", "source").firstNotNullOfOrNull { (a[it] as? kotlinx.serialization.json.JsonPrimitive)?.content } }
+        if (!path.isNullOrBlank()) return FileIcons.forPath(project, path, isDirectory = call.name == "list_directory")
+        val name = call.name
+        return when {
+            name.startsWith("search") || name.startsWith("find") -> AllIcons.Actions.Search
+            name.startsWith("go_to") -> AllIcons.Actions.Forward
+            name.startsWith("vcs") -> AllIcons.Vcs.Branch
+            name.startsWith("php") -> AllIcons.Nodes.Class
+            name.startsWith("get_") || name.startsWith("list") || name.startsWith("read") -> AllIcons.Actions.Preview
+            else -> AllIcons.Actions.Edit
+        }
+    }
+
+    private fun toolGroups(): List<ToolGroupView> = messages.components.filterIsInstance<ToolGroupView>()
+
+    /** Lauf beendet: offene Tool-Aufrufe und Rückfragen nicht mehr als laufend anzeigen. */
+    private fun stopRunningViews() {
+        toolGroups().forEach { it.stopRunning() }
+        questionLogs.values.forEach { it.stopRunning() }
     }
 
     private fun onEvent(event: AgentEvent) {
@@ -296,15 +367,20 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             }
             is AgentEvent.ToolStarted -> {}
             is AgentEvent.ToolFinished -> {
-                toolOwners[event.call.id]?.toolView(event.call.id)?.setResult(event.result)
+                toolOwners[event.call.id]?.setResult(event.call.id, event.result)
+                questionLogs[event.call.id]?.setResult(event.result)
                 scrollToBottom()
             }
+            is AgentEvent.QuestionAsked -> showQuestion(event.question)
+            is AgentEvent.QuestionClosed -> composer.hideQuestion(event.id)
             is AgentEvent.RunStateChanged -> {
                 composer.setRunning(event.running)
                 if (!event.running) {
                     flushStream()
                     streamingView?.let { if (pendingStreamText.isNullOrBlank()) messages.remove(it) }
                     streamingView = null
+                    stopRunningViews()
+                    composer.hideQuestion()
                     composer.statusLabel.text = composer.statusLabel.text.takeIf { it.startsWith("Kontext") }
                     updateReviewBanner()
                     titleLabel.text = service.current.title
@@ -351,31 +427,31 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             val pending = changes.pendingChanges()
             reviewBanner.removeAll()
             if (pending.isEmpty() || service.isRunning) {
-                reviewBanner.isVisible = false
-                reviewBanner.parent?.revalidate()
+                reviewHolder.isVisible = false
+                reviewHolder.parent?.revalidate()
                 return@launch
             }
             val added = pending.sumOf { it.added }
             val removed = pending.sumOf { it.removed }
-            reviewBanner.add(JBLabel("${pending.size} Datei(en) vom Agenten geändert  (+$added −$removed)", AllIcons.Actions.Diff, JBLabel.LEFT), BorderLayout.CENTER)
-            reviewBanner.add(JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(4), 0)).apply {
+            reviewBanner.add(JBLabel("${pending.size} Datei(en) geändert  +$added −$removed", AllIcons.Actions.Diff, JBLabel.LEFT).apply {
+                font = ChatTheme.smallFont()
+                iconTextGap = JBUI.scale(6)
+            }, BorderLayout.CENTER)
+            reviewBanner.add(JPanel(HorizontalLayout(JBUI.scale(4))).apply {
                 isOpaque = false
-                add(JButton("Review").apply { addActionListener { openReview() } })
-                add(JButton("Alle übernehmen", AllIcons.Actions.Checked).apply { addActionListener { uiScope.launch { changes.acceptAll() } } })
-                add(JButton("Alle verwerfen", AllIcons.Actions.Rollback).apply {
-                    addActionListener {
-                        if (Messages.showYesNoDialog(project, "Alle ${pending.size} Änderungen des Agenten verwerfen?", "OO-Assistant", null) == Messages.YES) {
-                            uiScope.launch { changes.rejectAll() }
-                        }
+                add(FlatButton("Review", tooltip = "Änderungen im Diff prüfen", surface = 1, filled = true) { openReview() })
+                add(iconButton(AllIcons.Actions.Checked, "Alle übernehmen", surface = 1) { uiScope.launch { changes.acceptAll() } })
+                add(iconButton(AllIcons.Actions.Rollback, "Alle verwerfen", surface = 1) {
+                    if (Messages.showYesNoDialog(project, "Alle ${pending.size} Änderungen des Agenten verwerfen?", "OO-Assistant", null) == Messages.YES) {
+                        uiScope.launch { changes.rejectAll() }
                     }
                 })
             }, BorderLayout.EAST)
-            reviewBanner.isVisible = true
-            reviewBanner.parent?.revalidate()
+            reviewHolder.isVisible = true
+            reviewHolder.parent?.revalidate()
             reviewBanner.repaint()
         }
     }
-
     private fun openReview() {
         val toolWindow = ToolWindowManager.getInstance(project).getToolWindow(ChatToolWindowFactory.ID) ?: return
         toolWindow.contentManager.findContent(ChatToolWindowFactory.REVIEW_TAB)?.let { toolWindow.contentManager.setSelectedContent(it) }
@@ -388,12 +464,10 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 val connection = withContext(Dispatchers.IO) { CredentialsStore.load() }
                 if (!connection.isComplete) return@launch
                 val models = withContext(Dispatchers.IO) { ModelCatalog.get().refresh() }
-                val selected = composer.modelCombo.editor.item as? String
-                composer.modelCombo.removeAllItems()
-                models.forEach { composer.modelCombo.addItem(it) }
-                val target = selected?.takeIf { it.isNotBlank() } ?: AssistantSettings.get().chatModel?.takeIf { it.isNotBlank() } ?: models.firstOrNull()
+                composer.setModels(models)
+                val target = composer.model ?: AssistantSettings.get().chatModel?.takeIf { it.isNotBlank() } ?: models.firstOrNull()
                 if (target != null) {
-                    composer.modelCombo.selectedItem = target
+                    composer.model = target
                     service.setModel(target)
                 }
             } catch (e: Exception) {

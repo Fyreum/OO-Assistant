@@ -7,10 +7,13 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -24,6 +27,7 @@ import oo.assistant.agent.RunHost
 import oo.assistant.llm.LiteLlmClient
 import oo.assistant.settings.AssistantSettings
 import oo.assistant.tools.ReadCache
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -201,6 +205,37 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
             LOG.info("Titel konnte nicht erzeugt werden: ${e.message}")
             conv.title = firstUser.lineSequence().first().take(60)
         }
+    }
+
+    // ------------------------------------------------------------ Rückfragen
+
+    private val questionLock = Mutex()
+    @Volatile
+    private var questionAnswer: CompletableDeferred<QuestionResponse>? = null
+
+    /** Offene Rückfrage des laufenden Agenten (z. B. für ein neu geöffnetes Chat-Fenster). */
+    @Volatile
+    var pendingQuestion: PendingQuestion? = null
+        private set
+
+    override suspend fun askUser(questions: List<UserQuestion>): QuestionResponse = questionLock.withLock {
+        val pending = PendingQuestion(UUID.randomUUID().toString(), questions)
+        val answer = CompletableDeferred<QuestionResponse>()
+        questionAnswer = answer
+        pendingQuestion = pending
+        emit(AgentEvent.QuestionAsked(pending))
+        try {
+            answer.await()
+        } finally {
+            pendingQuestion = null
+            questionAnswer = null
+            emit(AgentEvent.QuestionClosed(pending.id))
+        }
+    }
+
+    /** Antwort aus der UI. Ignoriert veraltete Rückfragen. */
+    fun answerQuestion(id: String, response: QuestionResponse) {
+        if (pendingQuestion?.id == id) questionAnswer?.complete(response)
     }
 
     // ------------------------------------------------------------ RunHost

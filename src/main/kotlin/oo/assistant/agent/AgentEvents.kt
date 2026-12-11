@@ -1,6 +1,7 @@
 package oo.assistant.agent
 
 import oo.assistant.chat.ChatMessage
+import oo.assistant.chat.PendingQuestion
 import oo.assistant.llm.ToolCall
 import oo.assistant.llm.Usage
 import oo.assistant.tools.ToolResult
@@ -17,4 +18,8 @@ sealed interface AgentEvent {
     data class UsageUpdated(val last: Usage, val contextTokens: Int, val maxContextTokens: Int) : AgentEvent
     data class Status(val text: String?) : AgentEvent
     data object AttachmentsChanged : AgentEvent
+    /** Das Modell wartet auf Antworten des Nutzers. */
+    data class QuestionAsked(val question: PendingQuestion) : AgentEvent
+    /** Rückfrage beantwortet, übersprungen oder abgebrochen. */
+    data class QuestionClosed(val id: String) : AgentEvent
 }

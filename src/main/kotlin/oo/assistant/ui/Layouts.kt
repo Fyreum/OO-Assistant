@@ -2,7 +2,6 @@ package oo.assistant.ui
 
 import com.intellij.util.ui.HTMLEditorKitBuilder
 import com.intellij.util.ui.JBUI
-import com.intellij.util.ui.UIUtil
 import java.awt.Component
 import java.awt.Container
 import java.awt.Dimension
@@ -75,7 +74,7 @@ class WrappingHtmlPane(private val onLink: (String) -> Unit = {}) : JEditorPane(
         isOpaque = false
         border = JBUI.Borders.empty()
         putClientProperty(HONOR_DISPLAY_PROPERTIES, true)
-        font = UIUtil.getLabelFont()
+        font = ChatTheme.font()
         addHyperlinkListener { e ->
             if (e.eventType == HyperlinkEvent.EventType.ACTIVATED) onLink(e.description ?: e.url?.toString().orEmpty())
         }
@@ -98,5 +97,40 @@ class WrappingHtmlPane(private val onLink: (String) -> Unit = {}) : JEditorPane(
         val h = view.getPreferredSpan(javax.swing.text.View.Y_AXIS).toInt()
         val insets = insets
         return Dimension(w, h + insets.top + insets.bottom)
+    }
+}
+
+/** Umbrechendes Fluss-Layout ohne führenden Abstand (bündig mit dem übrigen Inhalt). */
+class WrapLayout(private val hgap: Int, private val vgap: Int) : LayoutManager {
+    override fun addLayoutComponent(name: String?, comp: Component?) {}
+    override fun removeLayoutComponent(comp: Component?) {}
+    override fun minimumLayoutSize(parent: Container): Dimension = preferredLayoutSize(parent)
+
+    override fun preferredLayoutSize(parent: Container): Dimension = arrange(parent, apply = false)
+
+    override fun layoutContainer(parent: Container) {
+        arrange(parent, apply = true)
+    }
+
+    private fun arrange(parent: Container, apply: Boolean): Dimension {
+        val insets = parent.insets
+        val available = (parent.width.takeIf { it > 0 } ?: parent.parent?.width?.takeIf { it > 0 } ?: Int.MAX_VALUE) - insets.left - insets.right
+        var x = 0
+        var y = 0
+        var rowHeight = 0
+        var maxWidth = 0
+        for (c in parent.components.filter { it.isVisible }) {
+            val d = c.preferredSize
+            if (x > 0 && x + d.width > available) {
+                y += rowHeight + vgap
+                x = 0
+                rowHeight = 0
+            }
+            if (apply) c.setBounds(insets.left + x, insets.top + y, minOf(d.width, available), d.height)
+            x += d.width + hgap
+            rowHeight = maxOf(rowHeight, d.height)
+            maxWidth = maxOf(maxWidth, x - hgap)
+        }
+        return Dimension(maxWidth + insets.left + insets.right, y + rowHeight + insets.top + insets.bottom)
     }
 }

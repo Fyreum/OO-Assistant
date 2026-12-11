@@ -10,6 +10,7 @@ import com.intellij.ui.components.JBTextField
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.COLUMNS_LARGE
 import com.intellij.ui.dsl.builder.bindIntText
+import com.intellij.ui.dsl.builder.bindIntValue
 import com.intellij.ui.dsl.builder.bindItem
 import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
@@ -27,16 +28,13 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
     private lateinit var urlField: JBTextField
     private lateinit var keyField: JBPasswordField
     private lateinit var testResult: javax.swing.JLabel
-    private val chatModels = DefaultComboBoxModel<String>()
     private val smallModels = DefaultComboBoxModel<String>()
 
     override fun createPanel(): DialogPanel {
         val connection = CredentialsStore.loadFromEdt()
         url = connection.baseUrl
         key = connection.apiKey
-        listOf(chatModels, smallModels).forEach { m ->
-            if (m.size == 0) oo.assistant.llm.ModelCatalog.get().models.forEach { m.addElement(it) }
-        }
+        if (smallModels.size == 0) oo.assistant.llm.ModelCatalog.get().models.forEach { smallModels.addElement(it) }
         return panel {
             group("LiteLLM-Verbindung") {
                 row("URL:") {
@@ -54,14 +52,11 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
                 row { comment("Proxy und Zertifikate: Einstellungen › Appearance & Behavior › System Settings › HTTP Proxy bzw. Tools › Server Certificates.") }
             }
             group("Modelle") {
-                row("Chat-Modell:") {
-                    comboBox(chatModels).applyToComponent { isEditable = true }
-                        .bindItem({ s.chatModel.orEmpty() }, { s.chatModel = it.orEmpty() }).columns(COLUMNS_LARGE)
-                }
+                row { comment("Das Chat-Modell wird direkt in der Eingabeleiste des Chats gewählt.") }
                 row("Kleines Modell:") {
                     comboBox(smallModels).applyToComponent { isEditable = true }
                         .bindItem({ s.smallModel.orEmpty() }, { s.smallModel = it.orEmpty() }).columns(COLUMNS_LARGE)
-                        .comment("Für Commit-Messages, Chat-Titel und Zusammenfassungen. Leer = Chat-Modell.")
+                        .comment("Für Commit-Messages, Chat-Titel und Zusammenfassungen. Leer = aktuelles Chat-Modell.")
                 }
                 row("Max. Ausgabe-Tokens:") { intTextField(256..200_000).bindIntText(s::maxOutputTokens) }
                 row("Kontextgröße (Fallback):") {
@@ -72,6 +67,10 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
                     comboBox(CacheMode.entries).bindItem({ s.cacheMode }, { s.cacheMode = it ?: CacheMode.AUTO })
                 }
                 row { checkBox("Anthropic: 1h-Cache für System-Prompt und Tools").bindSelected(s::anthropicLongCacheTtl) }
+            }
+            group("Darstellung") {
+                row("Schriftgröße Chat:") { spinner(9..32).bindIntValue(s::chatFontSize) }
+                row("Schriftgröße Code:") { spinner(9..32).bindIntValue(s::codeFontSize) }
             }
             group("Agent") {
                 row("Max. Schritte pro Lauf:") { intTextField(1..500).bindIntText(s::maxIterations) }
@@ -109,6 +108,7 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
 
     override fun apply() {
         super.apply()
+        AssistantSettings.fireChanged()
         CredentialsStore.save(LiteLlmConnection(url.trim(), key.trim()))
     }
 
@@ -123,12 +123,10 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
         }, "Verbindung zu LiteLLM testen…", true, null)
         result.onSuccess { models ->
             testResult.text = "✓ Verbunden – ${models.size} Modelle verfügbar"
-            for (m in listOf(chatModels, smallModels)) {
-                val selected = m.selectedItem
-                m.removeAllElements()
-                models.forEach { m.addElement(it) }
-                m.selectedItem = selected
-            }
+            val selected = smallModels.selectedItem
+            smallModels.removeAllElements()
+            models.forEach { smallModels.addElement(it) }
+            smallModels.selectedItem = selected
         }.onFailure { e ->
             testResult.text = "✗ " + (e.message ?: e.javaClass.simpleName).take(200)
         }

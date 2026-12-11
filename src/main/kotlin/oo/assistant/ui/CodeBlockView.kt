@@ -1,8 +1,8 @@
 package oo.assistant.ui
 
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
-import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileTypes.FileType
@@ -11,20 +11,18 @@ import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.Project
 import com.intellij.ui.EditorTextField
-import com.intellij.ui.JBColor
-import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.JBUI
-import com.intellij.util.ui.UIUtil
 import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.datatransfer.StringSelection
-import javax.swing.JButton
 import javax.swing.JPanel
+import kotlin.math.roundToInt
 
 /** Code-Block mit IDE-Syntax-Highlighting, Kopieren und Einfügen an Cursor. */
-class CodeBlockView(private val project: Project, language: String, code: String) : JPanel(BorderLayout()) {
+class CodeBlockView(private val project: Project, language: String, code: String) :
+    RoundedPanel(BorderLayout(), ChatTheme.RADIUS, ChatTheme.codeBackground, ChatTheme.cardBorder) {
 
     var language: String = language
         private set
@@ -32,10 +30,10 @@ class CodeBlockView(private val project: Project, language: String, code: String
     private var expanded = false
     private val fileType: FileType = fileTypeFor(language)
     private val langLabel = JBLabel(language.ifBlank { "code" }).apply {
-        foreground = UIUtil.getContextHelpForeground()
-        font = JBUI.Fonts.smallFont()
+        foreground = ChatTheme.muted
+        font = ChatTheme.smallFont()
     }
-    private val expandLink = ActionLink("") { expanded = !expanded; updateExpand() }
+    private val expandLink = FlatButton(surface = 1) { expanded = !expanded; updateExpand() }.apply { foreground = ChatTheme.muted }
 
     private val field = object : EditorTextField(code, project, fileType) {
         override fun createEditor(): EditorEx {
@@ -47,13 +45,20 @@ class CodeBlockView(private val project: Project, language: String, code: String
                 isFoldingOutlineShown = false
                 isUseSoftWraps = false
                 additionalLinesCount = 0
-                additionalColumnsCount = 1
+                additionalColumnsCount = 0
                 isCaretRowShown = false
                 isRightMarginShown = false
                 isIndentGuidesShown = false
             }
-            editor.backgroundColor = EditorColorsManager.getInstance().globalScheme.defaultBackground
-            editor.setBorder(JBUI.Borders.empty(4, 6))
+            editor.colorsScheme.editorFontSize = ChatTheme.codeFontSize().roundToInt()
+            editor.backgroundColor = ChatTheme.codeBackground
+            editor.setBorder(JBUI.Borders.empty())
+            editor.scrollPane.border = JBUI.Borders.empty()
+            editor.scrollPane.horizontalScrollBarPolicy = javax.swing.ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+            editor.scrollPane.viewport.addComponentListener(object : java.awt.event.ComponentAdapter() {
+                override fun componentResized(e: java.awt.event.ComponentEvent) = updateHorizontalScrollbar()
+            })
+            editor.scrollPane.verticalScrollBarPolicy = javax.swing.ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED
             return editor
         }
 
@@ -61,7 +66,7 @@ class CodeBlockView(private val project: Project, language: String, code: String
             val pref = super.getPreferredSize()
             if (expanded) return pref
             val lineHeight = editor?.lineHeight ?: JBUI.scale(18)
-            val maxHeight = lineHeight * COLLAPSED_LINES + JBUI.scale(12)
+            val maxHeight = lineHeight * COLLAPSED_LINES + JBUI.scale(16)
             return Dimension(pref.width, minOf(pref.height, maxHeight))
         }
     }.apply {
@@ -70,24 +75,29 @@ class CodeBlockView(private val project: Project, language: String, code: String
     }
 
     init {
-        border = JBUI.Borders.customLine(JBColor.border(), 1)
+        // Innenabstand >= Radius*(1-1/sqrt 2): Inhalt bleibt innerhalb der abgerundeten Ecken
+        border = JBUI.Borders.empty(INSET)
+        field.border = JBUI.Borders.empty()
         val header = JPanel(BorderLayout()).apply {
-            isOpaque = true
-            background = UIUtil.getPanelBackground()
-            border = JBUI.Borders.empty(2, 6)
+            isOpaque = false
+            border = JBUI.Borders.empty(2, ChatTheme.PAD_H - INSET, 0, 0)
             add(langLabel, BorderLayout.WEST)
             val actions = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(4), 0)).apply {
                 isOpaque = false
                 add(expandLink)
-                add(iconButton(AllIcons.Actions.Copy, "Kopieren") {
+                add(iconButton(AllIcons.Actions.Copy, "Kopieren", surface = 1) {
                     CopyPasteManager.getInstance().setContents(StringSelection(this@CodeBlockView.code))
                 })
-                add(iconButton(AllIcons.Actions.MenuPaste, "An Cursor einfügen") { insertAtCaret() })
+                add(iconButton(AllIcons.Actions.MenuPaste, "An Cursor einfügen", surface = 1) { insertAtCaret() })
             }
             add(actions, BorderLayout.EAST)
         }
         add(header, BorderLayout.NORTH)
-        add(field, BorderLayout.CENTER)
+        add(JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(2, ChatTheme.PAD_H - INSET, ChatTheme.PAD_V - INSET, ChatTheme.PAD_H - INSET)
+            add(field, BorderLayout.CENTER)
+        }, BorderLayout.CENTER)
         updateExpand()
     }
 
@@ -96,7 +106,28 @@ class CodeBlockView(private val project: Project, language: String, code: String
         code = newCode
         field.text = newCode
         updateExpand()
+        updateHorizontalScrollbar()
         revalidate()
+    }
+
+    /**
+     * Der Editor meldet eine Mindestbreite (~80 Spalten) unabhängig vom Inhalt; die Scrollbar daher nur zeigen,
+     * wenn die längste Zeile tatsächlich breiter als der sichtbare Bereich ist.
+     */
+    private fun updateHorizontalScrollbar() {
+        val editor = field.editor as? EditorEx ?: return
+        val viewport = editor.scrollPane.viewport
+        if (viewport.width <= 0) return
+        val widest = runReadActionBlocking {
+            val doc = editor.document
+            (0 until doc.lineCount).maxOfOrNull { editor.offsetToXY(doc.getLineEndOffset(it)).x } ?: 0
+        }
+        val policy = if (widest + JBUI.scale(4) > viewport.width) javax.swing.ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED
+        else javax.swing.ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+        if (editor.scrollPane.horizontalScrollBarPolicy != policy) {
+            editor.scrollPane.horizontalScrollBarPolicy = policy
+            field.revalidate()
+        }
     }
 
     private fun updateExpand() {
@@ -116,17 +147,9 @@ class CodeBlockView(private val project: Project, language: String, code: String
         }
     }
 
-    private fun iconButton(icon: javax.swing.Icon, tooltip: String, action: () -> Unit) = JButton(icon).apply {
-        toolTipText = tooltip
-        isBorderPainted = false
-        isContentAreaFilled = false
-        isFocusable = false
-        preferredSize = Dimension(JBUI.scale(22), JBUI.scale(22))
-        addActionListener { action() }
-    }
-
     companion object {
         private const val COLLAPSED_LINES = 30
+        private const val INSET = 4
 
         private val aliases = mapOf(
             "php" to "php", "js" to "js", "javascript" to "js", "ts" to "ts", "typescript" to "ts", "jsx" to "jsx", "tsx" to "tsx",

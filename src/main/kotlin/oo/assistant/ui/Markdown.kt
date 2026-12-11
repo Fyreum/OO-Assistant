@@ -54,7 +54,11 @@ object MarkdownHtml {
     private val flavour = GFMFlavourDescriptor()
     private val fileRef = Regex("<code>([A-Za-z0-9_./\\\\-]+\\.[A-Za-z][A-Za-z0-9]{0,7})(?::(\\d+)(?:[-–]\\d+)?)?</code>")
 
-    fun toHtml(markdown: String): String {
+    /** Vollständiges HTML mit Chat-Stylesheet. */
+    fun toHtml(markdown: String): String = ChatTheme.document(body(markdown))
+
+    /** Nur der HTML-Inhalt (ohne Stylesheet), ohne IDE-Abhängigkeiten. */
+    fun body(markdown: String): String {
         val tree = MarkdownParser(flavour, false, CancellationToken.NonCancellable).buildMarkdownTreeFromString(markdown as CharSequence)
         var html = HtmlGenerator(markdown, tree, flavour).generateHtml()
         html = html.removePrefix("<body>").removeSuffix("</body>")
@@ -64,9 +68,9 @@ object MarkdownHtml {
             val line = m.groupValues[2]
             "<a href=\"oo-file:$path${if (line.isNotEmpty()) ":$line" else ""}\">${m.value}</a>"
         }
-        return "<html><body>$html</body></html>"
+        return html
     }
 
     fun plain(text: String): String =
-        "<html><body>" + StringUtil.escapeXmlEntities(text).replace("\n", "<br>") + "</body></html>"
+        ChatTheme.document("<p>" + StringUtil.escapeXmlEntities(text.trim()).replace("\n", "<br>") + "</p>")
 }

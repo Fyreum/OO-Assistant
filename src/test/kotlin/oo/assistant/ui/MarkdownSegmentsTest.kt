@@ -27,7 +27,7 @@ class MarkdownSegmentsTest {
 
     @Test
     fun `file references become links`() {
-        val html = MarkdownHtml.toHtml("Siehe `src/Service/Invoice.php:42` und `1.5`")
+        val html = MarkdownHtml.body("Siehe `src/Service/Invoice.php:42` und `1.5`")
         assertTrue(html.contains("href=\"oo-file:src/Service/Invoice.php:42\""))
         assertFalse(html.contains("oo-file:1.5"))
     }

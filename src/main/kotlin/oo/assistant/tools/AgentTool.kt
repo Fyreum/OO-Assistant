@@ -67,6 +67,8 @@ class ToolContext(
     val readCache: ReadCache,
     val callNumber: Int,
     val confirm: suspend (String) -> Boolean,
+    /** Rückfrage an den Nutzer; wartet auf die Antwort (siehe [AskUserTool]). */
+    val askUser: suspend (List<oo.assistant.chat.UserQuestion>) -> oo.assistant.chat.QuestionResponse = { oo.assistant.chat.QuestionResponse.Unavailable },
 )
 
 /**

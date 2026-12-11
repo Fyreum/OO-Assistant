@@ -70,11 +70,21 @@ object ContextComposer {
                     val file = sandbox.findForRead(ref.path)
                     val rel = sandbox.relativePath(file)
                     if (file.isDirectory) {
+                        // Projekt-Root ("Projektstruktur"): zwei Ebenen, sonst nur der Ordnerinhalt
+                        val depth = if (rel.isEmpty()) 2 else 1
                         val listing = readAction {
-                            file.children.filter { sandbox.isReadAllowed(it) }.sortedBy { it.name.lowercase() }.take(200)
-                                .joinToString("\n") { "  " + it.name + if (it.isDirectory) "/" else "" }
+                            val lines = mutableListOf<String>()
+                            fun walk(dir: com.intellij.openapi.vfs.VirtualFile, level: Int) {
+                                for (child in dir.children.filter { sandbox.isReadAllowed(it) }.sortedBy { it.name.lowercase() }) {
+                                    if (lines.size >= 300) return
+                                    lines += "  ".repeat(level) + child.name + if (child.isDirectory) "/" else ""
+                                    if (child.isDirectory && level < depth) walk(child, level + 1)
+                                }
+                            }
+                            walk(file, 1)
+                            lines.joinToString("\n")
                         }
-                        sb.append("--- folder $rel/ (contents via tools) ---\n").append(listing).append('\n')
+                        sb.append(if (rel.isEmpty()) "--- project structure (2 levels) ---\n" else "--- folder $rel/ (contents via tools) ---\n").append(listing).append('\n')
                         frozen += ref.copy(path = rel, isDirectory = true)
                         continue
                     }

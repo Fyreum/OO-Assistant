@@ -1,0 +1,222 @@
+package oo.assistant.ui
+
+import com.intellij.ide.ui.LafManager
+import com.intellij.openapi.application.WriteAction
+import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VfsUtil
+import com.intellij.testFramework.HeavyPlatformTestCase
+import com.intellij.testFramework.PsiTestUtil
+import com.intellij.util.ui.UIUtil
+import oo.assistant.chat.AttachmentRef
+import oo.assistant.chat.ChatMessage
+import oo.assistant.chat.ChatMode
+import oo.assistant.chat.ChatService
+import oo.assistant.chat.Role
+import oo.assistant.llm.ToolCall
+import java.awt.Component
+import java.awt.Container
+import java.awt.GraphicsEnvironment
+import java.awt.image.BufferedImage
+import java.nio.file.Files
+import java.nio.file.Path
+import javax.imageio.ImageIO
+import javax.swing.JFrame
+
+/**
+ * Rendert das Chat-Fenster in PNG-Dateien (build/ui-preview) zur visuellen Kontrolle.
+ * Läuft nur mit Umgebungsvariable OO_UI_PREVIEW=1.
+ */
+class ChatPreviewTest : HeavyPlatformTestCase() {
+
+    fun testRenderPreview() {
+        if (System.getenv("OO_UI_PREVIEW") == null) return
+        com.intellij.openapi.util.IconLoader.activate()
+        runCatching {
+            com.intellij.ui.IconManager.deactivate()
+            com.intellij.ui.IconManager.activate(com.intellij.ui.icons.CoreIconManager())
+        }.onFailure { println("icon manager: $it") }
+        val base = Path.of(project.basePath!!)
+        Files.createDirectories(base)
+        val root = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(base)!!
+        WriteAction.runAndWait<Exception> {
+            PsiTestUtil.addContentRoot(module, root)
+            val src = VfsUtil.createDirectoryIfMissing(root, "src")!!
+            VfsUtil.saveText(src.createChildData(this, "InvoiceService.php"), "<?php\nnamespace App;\nclass InvoiceService {}\n")
+            VfsUtil.saveText(root.createChildData(this, "PLAN.md"), "# Plan\n")
+            VfsUtil.saveText(root.createChildData(this, "composer.json"), "{}\n")
+        }
+
+        val conv = ChatService.get(project).current
+        conv.title = "OO-Assistant: Projektzusammenfassung"
+        conv.messages += ChatMessage(role = Role.USER, content = "fasse die wichtigsten punkte des projekts zusammen", mode = ChatMode.PLAN,
+            attachments = listOf(AttachmentRef("src/InvoiceService.php"), AttachmentRef("PLAN.md", 10, 40), AttachmentRef("src", isDirectory = true)))
+        conv.messages += ChatMessage(role = Role.ASSISTANT, content = "", mode = ChatMode.PLAN, toolCalls = listOf(
+            ToolCall("c1", "read_file", """{"path":"PLAN.md"}"""), ToolCall("c2", "list_directory", """{"path":"src"}""")))
+        conv.messages += ChatMessage(role = Role.TOOL, content = "# Plan …", toolCallId = "c1", toolName = "read_file")
+        conv.messages += ChatMessage(role = Role.TOOL, content = "InvoiceService.php", toolCallId = "c2", toolName = "list_directory")
+        conv.messages += ChatMessage(role = Role.ASSISTANT, content = "", mode = ChatMode.PLAN, toolCalls = listOf(
+            ToolCall("c3", "search_text", """{"query":"Invoice"}"""), ToolCall("c4", "read_file", """{"path":"composer.json"}""")))
+        conv.messages += ChatMessage(role = Role.TOOL, content = "3 Treffer", toolCallId = "c3", toolName = "search_text")
+        conv.messages += ChatMessage(role = Role.TOOL, content = "Datei nicht gefunden", toolCallId = "c4", toolName = "read_file", isError = true)
+        conv.messages += ChatMessage(role = Role.ASSISTANT, content = "", mode = ChatMode.PLAN, toolCalls = listOf(
+            ToolCall("c5", "ask_user", QUESTIONS)))
+        conv.messages += ChatMessage(role = Role.TOOL, toolCallId = "c5", toolName = "ask_user", content = "[#5] " + oo.assistant.chat.UserQuestions.format(
+            oo.assistant.chat.UserQuestions.parse(kotlinx.serialization.json.Json.parseToJsonElement(QUESTIONS) as kotlinx.serialization.json.JsonObject),
+            oo.assistant.chat.QuestionResponse.Answered(listOf(
+                oo.assistant.chat.QuestionAnswer(listOf("Architektur")),
+                oo.assistant.chat.QuestionAnswer(listOf("Kurz"), "mit Beispielen")))))
+        conv.messages += ChatMessage(role = Role.ASSISTANT, mode = ChatMode.PLAN, content = """
+            Hier die wichtigsten Punkte:
+
+            ### Architektur (`PLAN.md`)
+
+            - **Pakete** unter `src/main/kotlin/oo/assistant/`: `settings`, `sandbox`, `llm`
+            - **Zentrale Komponenten:** `AgentRunner`, `ToolRegistry`, `LiteLlmClient` (SSE)
+            - **Technik:** Swing statt Compose/Jewel, siehe `src/InvoiceService.php:3`
+
+            ### Verteilung & Betrieb
+
+            1. Kein Marketplace: ZIP-Installation oder Custom Plugin Repository
+            2. Bau mit Gradle, Ergebnis in `build/distributions/`
+
+            ```php
+            final class InvoiceService
+            {
+                public function approve(Invoice ${'$'}invoice): void {}
+            }
+            ```
+
+            Soll ich einzelne Bereiche vertiefen?
+        """.trimIndent())
+        conv.messages += ChatMessage(role = Role.NOTICE, content = "Lauf abgebrochen.")
+
+        oo.assistant.settings.AssistantSettings.get().chatModel = "claude-sonnet-4-5-20250929"
+        ChatService.get(project).addAttachment(AttachmentRef("src/InvoiceService.php"))
+        ChatService.get(project).addAttachment(AttachmentRef("PLAN.md"))
+        runCatching {
+            for (name in listOf("PLAN.md", "src/InvoiceService.php", "composer.json")) {
+                com.intellij.openapi.fileEditor.OpenFileDescriptor(project, root.findFileByRelativePath(name)!!).navigate(true)
+            }
+        }.onFailure { println("open editor failed: $it") }
+        val out = Path.of(System.getProperty("user.dir"), "build", "ui-preview")
+        Files.createDirectories(out)
+        println("headless=" + GraphicsEnvironment.isHeadless())
+        if (switchTheme(dark = false)) {
+            render(out.resolve("chat-light.png"), expand = false)
+            render(out.resolve("chat-light-expanded.png"), expand = true)
+            render(out.resolve("question-light.png"), expand = false, question = true)
+        }
+        if (switchTheme(dark = true)) {
+            render(out.resolve("chat-dark.png"), expand = false)
+            render(out.resolve("chat-dark-expanded.png"), expand = true)
+            render(out.resolve("question-dark.png"), expand = false, question = true)
+            renderComponent(out.resolve("attach-menu-dark.png")) { AttachMenu(project, {}, {}, {}).buildPanel() }
+        }
+    }
+
+    private fun switchTheme(dark: Boolean): Boolean = try {
+        val laf = LafManager.getInstance()
+        val theme = laf.installedThemes.firstOrNull { it.isDark == dark && it.name.contains(if (dark) "Dark" else "Light") }
+            ?: laf.installedThemes.firstOrNull { it.isDark == dark } ?: return false
+        laf.setCurrentLookAndFeel(theme, true)
+        laf.updateUI()
+        val scheme = EditorColorsManager.getInstance().getScheme(if (dark) "Darcula" else "Default")
+        if (scheme != null) EditorColorsManager.getInstance().setGlobalScheme(scheme)
+        println("theme=" + theme.name)
+        true
+    } catch (e: Throwable) {
+        println("theme switch failed: $e")
+        false
+    }
+
+    private fun renderComponent(file: Path, create: () -> javax.swing.JComponent) {
+        val panel = create()
+        val size = panel.preferredSize
+        val frame = JFrame().apply {
+            isUndecorated = true
+            contentPane.add(panel)
+            setSize(size.width, size.height)
+            addNotify()
+        }
+        panel.setSize(size.width, size.height)
+        repeat(3) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
+        val image = BufferedImage(size.width, size.height, BufferedImage.TYPE_INT_RGB)
+        val g = image.createGraphics()
+        g.color = com.intellij.util.ui.JBUI.CurrentTheme.Popup.BACKGROUND
+        g.fillRect(0, 0, size.width, size.height)
+        panel.paint(g)
+        g.dispose()
+        ImageIO.write(image, "png", file.toFile())
+        frame.dispose()
+        println("wrote $file")
+    }
+
+    private fun render(file: Path, expand: Boolean, question: Boolean = false) {
+        val disposable = Disposer.newDisposable()
+        try {
+            val panel = ChatPanel(project, disposable)
+            val width = 560
+            val height = 1250
+            val frame = if (!GraphicsEnvironment.isHeadless()) JFrame().apply {
+                isUndecorated = true
+                contentPane.add(panel)
+                setSize(width, height)
+                addNotify()
+            } else null
+            panel.setSize(width, height)
+            repeat(3) {
+                layoutAll(panel)
+                UIUtil.dispatchAllInvocationEvents()
+            }
+            if (question) {
+                val pending = oo.assistant.chat.PendingQuestion("q", listOf(
+                    oo.assistant.chat.UserQuestion("Wie soll es weitergehen?", "Weiter", listOf(
+                        oo.assistant.chat.QuestionOption("Weiter wie besprochen (Empfohlen)", "Ich mache mit dem aktuellen Stand weiter."),
+                        oo.assistant.chat.QuestionOption("Pausieren", "Ich stoppe hier und warte auf deine Anweisung."),
+                        oo.assistant.chat.QuestionOption("Zusammenfassung", "Ich fasse den bisherigen Stand kurz zusammen."))),
+                    oo.assistant.chat.UserQuestion("Welche Bereiche?", "Bereiche", listOf(
+                        oo.assistant.chat.QuestionOption("A", "a"), oo.assistant.chat.QuestionOption("B", "b")), multiSelect = true)))
+                findAll(panel, ComposerPanel::class.java).single().showQuestion(pending) {}
+                if (file.toString().contains("dark")) findAll(panel, QuestionPanel::class.java).single().select(1)
+                repeat(3) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
+            }
+            if (expand) {
+                findAll(panel, ToolGroupView::class.java).forEach { it.toggleExpanded() }
+                repeat(2) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
+            }
+            val image = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
+            val g = image.createGraphics()
+            panel.paint(g)
+            g.dispose()
+            ImageIO.write(image, "png", file.toFile())
+            frame?.dispose()
+            println("wrote $file")
+        } finally {
+            Disposer.dispose(disposable)
+        }
+    }
+
+    companion object {
+        private val QUESTIONS = """{"questions":[
+            {"question":"Welcher Bereich ist am wichtigsten?","header":"Fokus","multiSelect":false,"options":[
+                {"label":"Architektur","description":"Aufbau und Komponenten"},{"label":"Betrieb","description":"Build und Verteilung"}]},
+            {"question":"Wie ausführlich soll die Zusammenfassung sein?","header":"Umfang","multiSelect":false,"options":[
+                {"label":"Kurz","description":"Stichpunkte"},{"label":"Ausführlich","description":"Mit Details"}]}]}"""
+    }
+
+    private fun layoutAll(c: Component) {
+        if (c is Container) {
+            c.doLayout()
+            c.components.forEach { layoutAll(it) }
+        }
+    }
+
+    private fun <T> findAll(c: Component, type: Class<T>): List<T> {
+        val result = mutableListOf<T>()
+        if (type.isInstance(c)) result += type.cast(c)
+        if (c is Container) c.components.forEach { result += findAll(it, type) }
+        return result
+    }
+}

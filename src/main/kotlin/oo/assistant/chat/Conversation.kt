@@ -29,7 +29,7 @@ data class AttachmentRef(
     val hidden: Boolean = false,
 ) {
     val label: String
-        get() = buildString {
+        get() = if (isDirectory && (path == "." || path.isEmpty())) "Projektstruktur" else buildString {
             append(path.substringAfterLast('/'))
             if (startLine != null) append(":").append(startLine).append(if (endLine != null && endLine != startLine) "-$endLine" else "")
         }

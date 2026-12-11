@@ -17,6 +17,9 @@ Der vollständige Entwurf steht in [PLAN.md](PLAN.md).
   (Text, Symbole, Usages, Implementierungen, Definitionen), IDE-Probleme, Such-/Ersetz-Edits, Symbol ersetzen,
   Refactoring-Rename, Formatieren, Anlegen/Verschieben/Löschen (mit Bestätigung), PHP-Klasseninfo und
   Typhierarchie, VCS-Status/Diff.
+- **Rückfragen** (`ask_user`, in allen Modi): Das Modell kann 1–4 Fragen mit Antwortoptionen stellen. Die Fragen
+  erscheinen über dem Eingabefeld (Optionen per Klick oder Taste 1–n, Mehrfachauswahl, eigene Antwort im Textfeld,
+  „Überspringen“); der Lauf wartet so lange. Fragen und Antworten bleiben im Verlauf sichtbar.
 - **Große Dateien:** Outline zuerst, gezieltes Nachladen per Zeilenfenster oder Symbol, Edits per Such/Ersetz
   statt Komplett-Überschreiben.
 - **Review:** Nach jedem Agentenlauf alle Änderungen im Tab „Änderungen“ als Diff – pro Datei, pro Hunk oder
@@ -67,8 +70,10 @@ Ergebnis: `build/distributions/OO-Assistant-<version>.zip`.
 
 1. *Settings → Tools → OO-Assistant*: LiteLLM-URL und API-Key eintragen, „Verbindung testen“.
    URL und Key werden im Passwortspeicher der IDE (PasswordSafe) abgelegt, nicht in Konfigurationsdateien.
-2. Chat-Modell und kleines Modell (Titel, Kompaktierung, Commit-Messages) auswählen.
-3. Optional Cache-Modus, Token-Limits, Deny-Listen und Commit-Konventionen anpassen.
+2. Kleines Modell (Titel, Kompaktierung, Commit-Messages) auswählen. Das Chat-Modell wird direkt in der
+   Eingabeleiste des Chats gewählt (mit Suchfilter); die letzte Wahl gilt als Vorgabe für neue Chats.
+3. Optional Schriftgrößen (Chat/Code, Abschnitt „Darstellung“), Cache-Modus, Token-Limits, Deny-Listen und
+   Commit-Konventionen anpassen. Schriftgrößen wirken sofort auf offene Chat-Fenster.
 4. *Settings → Tools → OO-Assistant → Projekt*: Pfad der Regeldatei, projektspezifische Deny-Listen.
 5. Tool Window **OO-Assistant** (rechts) öffnen. Regeldatei über *Tools → OO-Assistant: Projektregeln öffnen*
    anlegen.
@@ -100,5 +105,12 @@ Netzwerk: Der Client nutzt die Proxy- und Zertifikatseinstellungen der IDE
 | `chat` | Konversation, Verlauf, Kontext/Anhänge |
 | `ui` | Tool Window, Chat, Review, Actions |
 | `php`, `vcs` | optionale Tools (nur wenn PHP- bzw. VCS-Plugin vorhanden) |
+
+Einheitliche Maße, Schriften und Farben der Chat-Oberfläche liegen zentral in `ui/ChatTheme.kt`.
+Visuelle Kontrolle ohne IDE-Start (rendert PNGs nach `build/ui-preview/`, helles und dunkles Theme):
+
+```bash
+OO_UI_PREVIEW=1 ./gradlew test --tests "*ChatPreviewTest*" -PplatformLocalPath="..."
+```
 
 Weitere Tools können andere Plugins über den Extension Point `oo.assistant.toolProvider` beisteuern.

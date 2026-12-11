@@ -17,7 +17,9 @@ import oo.assistant.changes.ChangeTracker
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.ChatMode
 import oo.assistant.chat.Conversation
+import oo.assistant.chat.QuestionResponse
 import oo.assistant.chat.Role
+import oo.assistant.chat.UserQuestion
 import oo.assistant.llm.LiteLlmClient
 import oo.assistant.llm.LlmException
 import oo.assistant.llm.ModelCatalog
@@ -40,6 +42,8 @@ interface RunHost {
     fun append(message: ChatMessage)
     fun emit(event: AgentEvent)
     fun persist()
+    /** Zeigt Rückfragen an und wartet auf die Antwort (abbrechbar). */
+    suspend fun askUser(questions: List<UserQuestion>): QuestionResponse
 }
 
 /**
@@ -207,6 +211,7 @@ class AgentRunner(
         val ctx = ToolContext(
             project = project, sandbox = sandbox, changes = changes, runId = runId, conversationId = conversation.id,
             settings = settings, readCache = readCache, callNumber = number, confirm = ::confirm,
+            askUser = { host.askUser(it) },
         )
         val result = try {
             tool.execute(ctx, args)

@@ -3,132 +3,243 @@ package oo.assistant.ui
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.Project
-import com.intellij.ui.JBColor
-import com.intellij.ui.RoundedLineBorder
-import com.intellij.ui.components.ActionLink
+import com.intellij.ui.AnimatedIcon
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBTextArea
-import com.intellij.util.ui.JBFont
+import com.intellij.ui.components.panels.HorizontalLayout
 import com.intellij.util.ui.JBUI
-import com.intellij.util.ui.UIUtil
+import oo.assistant.chat.AttachmentRef
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.ChatMode
 import oo.assistant.llm.ToolCall
 import oo.assistant.tools.ToolResult
 import java.awt.BorderLayout
-import java.awt.FlowLayout
 import java.awt.datatransfer.StringSelection
-import javax.swing.JButton
+import javax.swing.Icon
 import javax.swing.JComponent
 import javax.swing.JPanel
 
-private val USER_BG = JBColor(0xEEF3FB, 0x2C3340)
-private val TOOL_BG = JBColor(0xF6F7F9, 0x2A2C2F)
-private val ERROR_FG = JBColor(0xC7222D, 0xFF6B68)
-
-class UserMessageView(text: String, attachments: List<String>, mode: ChatMode?) : JPanel(StackLayout(JBUI.scale(4))) {
+/** Eigene Nachricht: abgerundete, leicht abgesetzte Fläche. */
+class UserMessageView(
+    project: Project,
+    text: String,
+    attachments: List<AttachmentRef>,
+    mode: ChatMode?,
+) : RoundedPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER)), ChatTheme.BUBBLE_RADIUS, ChatTheme.bubbleBackground) {
     init {
-        isOpaque = true
-        background = USER_BG
-        border = JBUI.Borders.compound(RoundedLineBorder(JBColor.border(), 8), JBUI.Borders.empty(6, 10))
-        add(JBLabel("Du" + (mode?.let { " · ${it.label}" } ?: "")).apply {
-            font = JBFont.small().asBold(); foreground = UIUtil.getContextHelpForeground()
-        })
-        add(WrappingHtmlPane().apply { setHtml(MarkdownHtml.plain(text)) })
+        border = JBUI.Borders.empty(ChatTheme.PAD_V + 2, ChatTheme.PAD_H + 2)
+        if (mode != null) {
+            add(JBLabel("Du · ${mode.label}").apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted })
+        }
+        if (text.isNotBlank()) add(WrappingHtmlPane().apply { setHtml(MarkdownHtml.plain(text)) })
         if (attachments.isNotEmpty()) {
-            add(JBLabel("📎 " + attachments.joinToString(", ")).apply {
-                font = JBFont.small(); foreground = UIUtil.getContextHelpForeground()
+            add(JPanel(WrapLayout(JBUI.scale(4), JBUI.scale(4))).apply {
+                isOpaque = false
+                for (ref in attachments) {
+                    add(FileChip(project, ref.path, ref.label, ref.isDirectory, surfaceLevel = 2,
+                        onClick = { FileLinks.open(project, ref.path + (ref.startLine?.let { ":$it" } ?: "")) }))
+                }
             })
         }
     }
 }
 
-class NoticeView(text: String, isError: Boolean) : JPanel(StackLayout()) {
+/** Hinweis- oder Fehlerzeile (z. B. Abbruch, Zusammenfassung). */
+class NoticeView(text: String, isError: Boolean) : JPanel(BorderLayout(JBUI.scale(6), 0)) {
     init {
         isOpaque = false
-        border = JBUI.Borders.empty(2, 4)
+        border = JBUI.Borders.empty(0, 2)
+        add(JBLabel(if (isError) AllIcons.General.Warning else AllIcons.General.Information).apply {
+            verticalAlignment = JBLabel.TOP
+            border = JBUI.Borders.emptyTop(JBUI.scale(1))
+        }, BorderLayout.WEST)
         add(WrappingHtmlPane().apply {
-            font = JBFont.small()
-            foreground = if (isError) ERROR_FG else UIUtil.getContextHelpForeground()
-            setHtml(MarkdownHtml.plain((if (isError) "⚠ " else "ℹ ") + text))
-        })
+            setHtml(MarkdownHtml.plain(text).replace("<body>", "<body style=\"color: ${com.intellij.ui.ColorUtil.toHtmlColor(if (isError) ChatTheme.error else ChatTheme.muted)}\">"))
+        }, BorderLayout.CENTER)
     }
 }
 
-/** Einklappbare Karte für einen Tool-Aufruf. */
-class ToolCallView(val call: ToolCall, description: String) : JPanel(StackLayout(JBUI.scale(2))) {
-    private val title = JBLabel()
-    private val details = JBTextArea().apply {
-        isEditable = false; lineWrap = true; isOpaque = false
-        font = JBUI.Fonts.create(java.awt.Font.MONOSPACED, JBUI.Fonts.smallFont().size)
+/**
+ * Aufeinanderfolgende Tool-Aufrufe als eine einklappbare Karte.
+ * Eingeklappt (Standard) ist nur eine Zeile mit der Anzahl sichtbar.
+ */
+class ToolGroupView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.cardBackground) {
+    private val chevron = JBLabel(AllIcons.General.ChevronRight)
+    private val title = JBLabel().apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }
+    private val status = JBLabel()
+    private val list = JPanel(StackLayout(0)).apply {
+        isOpaque = false
         isVisible = false
-        border = JBUI.Borders.empty(4, 18, 4, 4)
+        border = JBUI.Borders.empty(0, ROW_INSET, ROW_INSET, ROW_INSET)
     }
-    private val toggle = ActionLink("Details") { details.isVisible = !details.isVisible; revalidate() }
-    private val baseText = "${icon(call.name)}  ${call.name}  ${description.take(120)}"
+    private val calls = LinkedHashMap<String, ToolCallView>()
+    private var expanded = false
+    private var stopped = false
 
     init {
-        isOpaque = true
-        background = TOOL_BG
-        border = JBUI.Borders.compound(RoundedLineBorder(JBColor.border(), 6), JBUI.Borders.empty(3, 8))
-        title.text = "$baseText  …"
-        title.font = JBFont.small()
-        title.foreground = UIUtil.getContextHelpForeground()
-        val head = JPanel(BorderLayout()).apply {
-            isOpaque = false
+        val header = RoundedPanel(BorderLayout(JBUI.scale(6), 0), ChatTheme.RADIUS, fill = null).apply {
+            border = JBUI.Borders.empty(ChatTheme.PAD_V - 2, ChatTheme.PAD_H - 2, ChatTheme.PAD_V - 2, ChatTheme.PAD_H)
+            add(chevron, BorderLayout.WEST)
             add(title, BorderLayout.CENTER)
-            add(toggle, BorderLayout.EAST)
+            add(status, BorderLayout.EAST)
         }
-        toggle.font = JBFont.small()
-        toggle.isVisible = false
-        add(head)
-        add(details)
+        header.onClick(onHover = { header.fill = if (it) ChatTheme.surface(2) else null; header.repaint() }) { toggleExpanded() }
+        add(header)
+        add(list)
+        updateHeader()
+    }
+
+    fun owns(id: String) = calls.containsKey(id)
+
+    fun add(call: ToolCall, description: String, icon: Icon): ToolCallView {
+        calls[call.id]?.let { return it }
+        stopped = false
+        val view = ToolCallView(call, description, icon) { revalidateUp() }
+        calls[call.id] = view
+        list.add(view)
+        updateHeader()
+        revalidateUp()
+        return view
+    }
+
+    fun setResult(id: String, result: ToolResult, onlyIfMissing: Boolean = false) {
+        val view = calls[id] ?: return
+        if (onlyIfMissing && view.hasResult) return
+        view.setResult(result)
+        updateHeader()
+    }
+
+    /** Lauf beendet: offene Aufrufe nicht mehr als laufend anzeigen. */
+    fun stopRunning() {
+        stopped = true
+        calls.values.filter { !it.hasResult }.forEach { it.markCancelled() }
+        updateHeader()
+    }
+
+    internal fun toggleExpanded() {
+        expanded = !expanded
+        list.isVisible = expanded
+        chevron.icon = if (expanded) AllIcons.General.ChevronDown else AllIcons.General.ChevronRight
+        revalidateUp()
+    }
+
+    private fun updateHeader() {
+        val count = calls.size
+        val errors = calls.values.count { it.isError }
+        val running = !stopped && calls.values.any { !it.hasResult }
+        title.text = buildString {
+            append(count).append(if (count == 1) " Tool-Aufruf" else " Tool-Aufrufe")
+            if (errors > 0) append(" · ").append(errors).append(if (errors == 1) " Fehler" else " Fehler")
+        }
+        status.icon = if (running) AnimatedIcon.Default.INSTANCE else null
+        status.isVisible = running
+    }
+
+    private fun revalidateUp() {
+        revalidate()
+        repaint()
+        (parent as? JComponent)?.revalidate()
+    }
+}
+
+/** Einrückung der Tool-Zeilen = Textanfang der Gruppen-Überschrift (Innenabstand + Chevron + Lücke). */
+private const val CALL_INDENT = ChatTheme.PAD_H - 2 + 16 + 6
+
+/** Abstand der Tool-Zeilen zum Kartenrand (für die abgerundete Hover-Fläche). */
+private const val ROW_INSET = 4
+
+/** Ein Tool-Aufruf innerhalb einer [ToolGroupView]: Icon, Name, Ziel, Status; Klick zeigt das Ergebnis. */
+class ToolCallView(
+    val call: ToolCall,
+    description: String,
+    icon: Icon,
+    private val onToggle: () -> Unit,
+) : JPanel(StackLayout(0)) {
+    private val label = JBLabel("", icon, JBLabel.LEFT).apply {
+        font = ChatTheme.smallFont()
+        iconTextGap = JBUI.scale(6)
+        text = "<html><nobr>${esc(call.name)}&nbsp;&nbsp;<span style=\"color:${hex(ChatTheme.muted)}\">${esc(description.take(140))}</span></nobr></html>"
+    }
+    private val status = JBLabel("…").apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }
+    private val details = JBTextArea().apply {
+        isEditable = false
+        lineWrap = true
+        isOpaque = false
+        font = ChatTheme.monoFont(ChatTheme.codeFontSize() - com.intellij.ui.scale.JBUIScale.scale(1f))
+        foreground = ChatTheme.foreground
+        border = JBUI.Borders.empty(ChatTheme.PAD_V - 2, ChatTheme.PAD_H - 2)
+    }
+    private val detailsCard = RoundedPanel(BorderLayout(), ChatTheme.RADIUS - 4, ChatTheme.codeBackground).apply {
+        add(details, BorderLayout.CENTER)
+        isVisible = false
     }
 
     var hasResult = false
         private set
+    var isError = false
+        private set
+
+    init {
+        isOpaque = false
+        val row = RoundedPanel(BorderLayout(JBUI.scale(8), 0), ChatTheme.RADIUS_SMALL, fill = null).apply {
+            border = JBUI.Borders.empty(3, CALL_INDENT - ROW_INSET, 3, ChatTheme.PAD_H - ROW_INSET)
+            add(label, BorderLayout.CENTER)
+            add(status, BorderLayout.EAST)
+        }
+        row.onClick(onHover = { row.fill = if (it && hasResult) ChatTheme.surface(2) else null; row.repaint() }) {
+            if (hasResult) {
+                detailsCard.isVisible = !detailsCard.isVisible
+                onToggle()
+            }
+        }
+        add(row)
+        add(JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(2, CALL_INDENT - ROW_INSET, 4, ChatTheme.PAD_H - ROW_INSET)
+            add(detailsCard, BorderLayout.CENTER)
+        })
+    }
 
     fun setResult(result: ToolResult) {
         hasResult = true
-        title.text = "$baseText  –  ${result.summary ?: if (result.isError) "Fehler" else "ok"}"
-        if (result.isError) title.foreground = ERROR_FG
-        details.text = result.text.take(8000)
-        toggle.isVisible = true
-        revalidate()
+        isError = result.isError
+        status.text = (result.summary ?: if (result.isError) "Fehler" else "ok").take(60)
+        status.foreground = if (result.isError) ChatTheme.error else ChatTheme.muted
+        details.text = result.text.take(8000).trimEnd()
+        toolTipText = "Klicken für Details"
     }
 
-    private fun icon(name: String) = when {
-        name.startsWith("search") || name.startsWith("find") -> "🔍"
-        name.startsWith("read") || name.startsWith("get") || name.startsWith("list") -> "📄"
-        name.startsWith("go_to") -> "➜"
-        else -> "✏️"
+    fun markCancelled() {
+        if (hasResult) return
+        status.text = "abgebrochen"
     }
+
+    private fun esc(s: String) = com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(s)
+    private fun hex(c: java.awt.Color) = com.intellij.ui.ColorUtil.toHtmlColor(c)
 }
 
-/** Antwort des Assistenten: Markdown-Text, Code-Blöcke und Tool-Karten. */
+/** Antwort des Assistenten: Markdown-Text und Code-Blöcke. Unsichtbar, solange kein Text vorhanden ist. */
 class AssistantMessageView(
     private val project: Project,
     private val onImplementPlan: (() -> Unit)? = null,
-) : JPanel(StackLayout(JBUI.scale(6))) {
+) : JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))) {
 
-    private val segmentPanel = JPanel(StackLayout(JBUI.scale(6))).apply { isOpaque = false }
-    private val toolPanel = JPanel(StackLayout(JBUI.scale(3))).apply { isOpaque = false }
-    private val footer = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(6), 0)).apply { isOpaque = false; isVisible = false }
+    private val segmentPanel = JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))).apply { isOpaque = false }
+    private val footer = JPanel(HorizontalLayout(JBUI.scale(6))).apply { isOpaque = false; isVisible = false }
     private val segmentViews = mutableListOf<Pair<MarkdownSegments.Segment, JComponent>>()
-    private val toolViews = LinkedHashMap<String, ToolCallView>()
     private var markdown: String = ""
 
     init {
         isOpaque = false
-        border = JBUI.Borders.empty(2, 2)
+        isVisible = false
         add(segmentPanel)
-        add(toolPanel)
         add(footer)
     }
 
     fun setMarkdown(text: String) {
         if (text == markdown) return
         markdown = text
+        isVisible = text.isNotBlank() || footer.isVisible
         val segments = MarkdownSegments.split(text)
         var i = 0
         while (i < segments.size) {
@@ -172,37 +283,21 @@ class AssistantMessageView(
         }
     }
 
-    fun addToolCall(call: ToolCall, description: String): ToolCallView {
-        toolViews[call.id]?.let { return it }
-        val view = ToolCallView(call, description)
-        toolViews[call.id] = view
-        toolPanel.add(view)
-        toolPanel.revalidate()
-        return view
-    }
-
-    fun toolView(id: String): ToolCallView? = toolViews[id]
-
     fun finish(message: ChatMessage) {
         setMarkdown(message.content.orEmpty())
         footer.removeAll()
+        if (message.mode == ChatMode.PLAN && message.toolCalls.isEmpty() && !message.content.isNullOrBlank() && onImplementPlan != null) {
+            footer.add(FlatButton("Plan umsetzen", AllIcons.Actions.Execute, "Plan im Code-Modus umsetzen", surface = 0, filled = true) {
+                onImplementPlan.invoke()
+            })
+        }
         if (!message.content.isNullOrBlank()) {
-            footer.add(smallButton(AllIcons.Actions.Copy, "Antwort kopieren") {
+            footer.add(iconButton(AllIcons.Actions.Copy, "Antwort kopieren") {
                 CopyPasteManager.getInstance().setContents(StringSelection(message.content))
             })
         }
-        if (message.mode == ChatMode.PLAN && message.toolCalls.isEmpty() && !message.content.isNullOrBlank() && onImplementPlan != null) {
-            footer.add(JButton("Plan umsetzen", AllIcons.Actions.Execute).apply { addActionListener { onImplementPlan.invoke() } })
-        }
         footer.isVisible = footer.componentCount > 0
+        isVisible = markdown.isNotBlank()
         revalidate()
-    }
-
-    private fun smallButton(icon: javax.swing.Icon, tooltip: String, action: () -> Unit) = JButton(icon).apply {
-        toolTipText = tooltip
-        isBorderPainted = false
-        isContentAreaFilled = false
-        isFocusable = false
-        addActionListener { action() }
     }
 }

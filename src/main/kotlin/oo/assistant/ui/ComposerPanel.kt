@@ -5,112 +5,206 @@ import com.intellij.ide.dnd.FileCopyPasteUtil
 import com.intellij.ide.util.gotoByName.ChooseByNamePopup
 import com.intellij.ide.util.gotoByName.ChooseByNamePopupComponent
 import com.intellij.ide.util.gotoByName.GotoFileModel
+import com.intellij.ide.util.gotoByName.GotoSymbolModel2
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.FileEditorManagerEvent
+import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFileSystemItem
-import com.intellij.ui.JBColor
-import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
-import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
-import com.intellij.util.ui.UIUtil
 import oo.assistant.chat.AttachmentRef
 import oo.assistant.chat.ChatMode
 import oo.assistant.chat.ChatService
+import oo.assistant.chat.PendingQuestion
+import oo.assistant.chat.QuestionResponse
 import oo.assistant.sandbox.ProjectSandbox
 import java.awt.BorderLayout
 import java.awt.Dimension
-import java.awt.FlowLayout
 import java.awt.datatransfer.Transferable
+import java.awt.event.FocusAdapter
+import java.awt.event.FocusEvent
 import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
-import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JPanel
+import javax.swing.ScrollPaneConstants
 import javax.swing.TransferHandler
 
-/** Eingabebereich: Text, Anhänge (@, Drag & Drop), Modus, Modell, Senden/Stopp. */
+/**
+ * Eingabebereich: Karte mit Anhängen, Text, Plus-Menü und Senden; darunter Modus, Modell und Status.
+ * Die aktive Editor-Datei wird automatisch als Kontext mitgesendet (als Chip sichtbar, wegklickbar).
+ */
 class ComposerPanel(
     private val project: Project,
     private val onSend: () -> Unit,
     private val onStop: () -> Unit,
-) : JPanel(BorderLayout()) {
+    private val onModeChanged: (ChatMode) -> Unit,
+    private val onModelChanged: (String) -> Unit,
+) : JPanel(BorderLayout(0, JBUI.scale(4))) {
 
     private val service = ChatService.get(project)
-    val input = JBTextArea(3, 20).apply {
+    private val sandbox = ProjectSandbox.get(project)
+
+    val input = JBTextArea(2, 20).apply {
         lineWrap = true
         wrapStyleWord = true
-        emptyText.text = "Nachricht… (Enter senden, Shift+Enter neue Zeile, @ Datei anhängen)"
-        border = JBUI.Borders.empty(6)
+        isOpaque = false
+        emptyText.text = PLACEHOLDER
+        border = JBUI.Borders.empty(ChatTheme.PAD_V, ChatTheme.PAD_H, 2, ChatTheme.PAD_H)
     }
-    val modeCombo = ComboBox(ChatMode.entries.toTypedArray()).apply {
-        toolTipText = "Ask: Fragen (lesend) · Plan: Umsetzungsplan (lesend) · Code: Änderungen umsetzen"
+
+    private var models: List<String> = emptyList()
+
+    private val modeSelector = SelectorButton(
+        initial = ChatMode.ASK,
+        placeholder = "Modus",
+        items = { ChatMode.entries.toList() },
+        label = { it.label },
+        description = { modeDescription(it) },
+        onSelect = { onModeChanged(it) },
+    ).apply { toolTipText = "Modus" }
+
+    private val modelSelector = SelectorButton<String>(
+        initial = null,
+        placeholder = "Modell wählen",
+        items = { models.ifEmpty { listOfNotNull(model) } },
+        emptyText = "Keine Modelle geladen – LiteLLM-Verbindung in den Einstellungen prüfen.",
+        onSelect = { onModelChanged(it) },
+    ).apply { toolTipText = "Chat-Modell (über LiteLLM)" }
+
+    val statusLabel = JBLabel()
+    private val chips = JPanel(WrapLayout(JBUI.scale(4), JBUI.scale(4))).apply {
+        isOpaque = false
+        border = JBUI.Borders.empty(ChatTheme.PAD_V, ChatTheme.PAD_H - 2, 0, ChatTheme.PAD_H - 2)
     }
-    val modelCombo = ComboBox<String>().apply {
-        isEditable = true
-        prototypeDisplayValue = "claude-sonnet-xx-xxxx"
-        toolTipText = "Modell (über LiteLLM)"
-    }
-    val includeEditor = JBCheckBox("Editor-Kontext", true).apply {
-        toolTipText = "Aktive Datei und Auswahl mitsenden"
-        font = JBFont.small()
-    }
-    val statusLabel = JBLabel().apply { font = JBFont.small(); foreground = UIUtil.getContextHelpForeground() }
-    private val chips = JPanel(WrapLayout(FlowLayout.LEFT, JBUI.scale(4), JBUI.scale(2))).apply { isOpaque = false }
-    private val sendButton = JButton("Senden", AllIcons.Actions.Execute)
+    private val attachButton = FlatButton(icon = AllIcons.General.Add, tooltip = "Kontext hinzufügen (@)", surface = 1) { showAttachMenu() }
+    private val sendButton = FlatButton("Senden", AllIcons.Actions.Execute, "Senden (Enter)", surface = 1) { primaryAction() }
+    /** Nur während einer Rückfrage sichtbar (der Senden-Button beantwortet dann die Frage). */
+    private val stopButton = FlatButton(icon = AllIcons.Actions.Suspend, tooltip = "Lauf abbrechen", surface = 1) { onStop() }.apply { isVisible = false }
+    private val card = RoundedPanel(BorderLayout(), ChatTheme.RADIUS + 2, ChatTheme.cardBackground, ChatTheme.cardBorder)
+    private val questionHolder = JPanel(BorderLayout()).apply { isOpaque = false; isVisible = false }
     private var running = false
 
+    /** Offene Rückfrage des Agenten; das Textfeld ist dann die eigene Antwort. */
+    private var question: QuestionPanel? = null
+    /** Vor der Rückfrage eingegebener Text, wird danach wiederhergestellt. */
+    private var draft: String? = null
+
+    /** Aktuell im Editor aktive Datei (wird automatisch mitgesendet, sofern nicht weggeklickt). */
+    private var activeFile: VirtualFile? = null
+    private var dismissedActiveFile: VirtualFile? = null
+
+    val includeActiveFile: Boolean
+        get() = activeFile != null && dismissedActiveFile != activeFile
+
+    var mode: ChatMode
+        get() = modeSelector.selected ?: ChatMode.ASK
+        set(value) {
+            modeSelector.selected = value
+        }
+
+    var model: String?
+        get() = modelSelector.selected
+        set(value) {
+            modelSelector.selected = value?.takeIf { it.isNotBlank() }
+        }
+
     init {
-        border = JBUI.Borders.compound(JBUI.Borders.customLineTop(JBColor.border()), JBUI.Borders.empty(4))
-        val scroll = JBScrollPane(input).apply {
-            preferredSize = Dimension(100, JBUI.scale(80))
-            border = JBUI.Borders.customLine(JBColor.border(), 1)
-        }
-        val attachButton = JButton(AllIcons.General.Add).apply {
-            toolTipText = "Datei anhängen (@)"
-            isFocusable = false
-            addActionListener { chooseFile() }
-        }
-        val bottom = JPanel(BorderLayout()).apply {
-            isOpaque = false
-            val left = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
-                isOpaque = false
-                add(modeCombo); add(modelCombo); add(attachButton); add(includeEditor)
+        isOpaque = false
+        border = JBUI.Borders.empty(ChatTheme.PAD_V, ChatTheme.OUTER, ChatTheme.PAD_V, ChatTheme.OUTER)
+
+        val scroll = object : JBScrollPane(input) {
+            /** Wächst mit dem Inhalt von MIN_LINES bis MAX_LINES Zeilen, danach wird gescrollt. */
+            override fun getPreferredSize(): Dimension {
+                val line = input.getFontMetrics(input.font).height
+                val extra = input.insets.top + input.insets.bottom
+                val h = input.preferredSize.height.coerceIn(line * MIN_LINES + extra, line * MAX_LINES + extra)
+                return Dimension(super.getPreferredSize().width, h)
             }
-            add(left, BorderLayout.CENTER)
-            add(JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(4), 0)).apply {
+        }.apply {
+            border = JBUI.Borders.empty()
+            isOpaque = false
+            viewport.isOpaque = false
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+        }
+        // Gleicher Abstand links und rechts: Plus-Button und Senden-Button sitzen gleich weit vom Rand
+        val bar = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(0, BAR_INSET, BAR_INSET, BAR_INSET)
+            add(attachButton, BorderLayout.WEST)
+            add(JPanel(com.intellij.ui.components.panels.HorizontalLayout(JBUI.scale(2))).apply {
                 isOpaque = false
-                add(statusLabel); add(sendButton)
+                add(stopButton)
+                add(sendButton)
             }, BorderLayout.EAST)
         }
-        add(chips, BorderLayout.NORTH)
-        add(scroll, BorderLayout.CENTER)
-        add(bottom, BorderLayout.SOUTH)
+        card.add(JPanel(StackLayout(0)).apply {
+            isOpaque = false
+            add(questionHolder)
+            add(chips)
+        }, BorderLayout.NORTH)
+        card.add(scroll, BorderLayout.CENTER)
+        card.add(bar, BorderLayout.SOUTH)
 
-        sendButton.addActionListener { if (running) onStop() else onSend() }
+        // Unter der Karte: Modus + Modell links (Text bündig mit dem Eingabetext), Status rechts
+        val options = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(0, ChatTheme.PAD_H - 4, 0, ChatTheme.PAD_H - 8)
+            add(JPanel(com.intellij.ui.components.panels.HorizontalLayout(JBUI.scale(2))).apply {
+                isOpaque = false
+                add(modeSelector)
+                add(modelSelector)
+            }, BorderLayout.WEST)
+            add(statusLabel.apply { border = JBUI.Borders.emptyRight(8) }, BorderLayout.EAST)
+        }
+        add(card, BorderLayout.CENTER)
+        add(options, BorderLayout.SOUTH)
+        applyFonts()
+
+        input.addFocusListener(object : FocusAdapter() {
+            override fun focusGained(e: FocusEvent) { card.line = ChatTheme.focusBorder; card.repaint() }
+            override fun focusLost(e: FocusEvent) { card.line = ChatTheme.cardBorder; card.repaint() }
+        })
         input.addKeyListener(object : KeyAdapter() {
             override fun keyPressed(e: KeyEvent) {
                 if (e.keyCode == KeyEvent.VK_ENTER && !e.isShiftDown && !e.isControlDown) {
                     e.consume()
-                    if (!running) onSend()
+                    if (question != null || !running) primaryAction()
                 }
             }
 
             override fun keyTyped(e: KeyEvent) {
+                val q = question
+                if (q != null) {
+                    // Ziffer im leeren Feld wählt eine Option der Rückfrage
+                    if (q.handleDigit(e.keyChar)) e.consume()
+                    return
+                }
                 if (e.keyChar == '@') {
                     val pos = input.caretPosition
                     val before = if (pos > 0) input.text[pos - 1] else ' '
                     if (before.isWhitespace()) {
                         e.consume()
-                        chooseFile()
+                        showAttachMenu()
                     }
                 }
+            }
+        })
+        input.document.addDocumentListener(object : com.intellij.ui.DocumentAdapter() {
+            override fun textChanged(e: javax.swing.event.DocumentEvent) {
+                updateSendButton()
+                card.revalidate()
             }
         })
         val dropHandler = object : TransferHandler() {
@@ -122,31 +216,160 @@ class ComposerPanel(
         refreshChips()
     }
 
+    /** Verfolgt die aktive Editor-Datei, solange [parent] lebt. */
+    fun trackActiveFile(parent: Disposable) {
+        project.messageBus.connect(parent).subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
+            override fun selectionChanged(event: FileEditorManagerEvent) = updateActiveFile()
+        })
+        updateActiveFile()
+    }
+
+    private fun updateActiveFile() {
+        val file = FileEditorManager.getInstance(project).selectedEditor?.file
+            ?.takeIf { it.isValid && !it.isDirectory && it.isInLocalFileSystem && sandbox.isReadAllowed(it) && FileDocumentManager.getInstance().getDocument(it) != null }
+        if (file != activeFile) {
+            activeFile = file
+            dismissedActiveFile = null
+            refreshChips()
+        }
+    }
+
+    /** Schriften nach Änderung der Einstellungen neu setzen. */
+    fun applyFonts() {
+        input.font = ChatTheme.font()
+        for (c in listOf(modeSelector, modelSelector, sendButton, statusLabel)) c.font = ChatTheme.smallFont()
+        question?.applyFonts()
+        modeSelector.foreground = ChatTheme.foreground
+        modelSelector.foreground = ChatTheme.foreground
+        sendButton.foreground = ChatTheme.foreground
+        statusLabel.foreground = ChatTheme.muted
+        refreshChips()
+        revalidate()
+        repaint()
+    }
+
+    fun setModels(list: List<String>) {
+        models = list
+    }
+
     fun setRunning(value: Boolean) {
         running = value
-        sendButton.text = if (value) "Stopp" else "Senden"
-        sendButton.icon = if (value) AllIcons.Actions.Suspend else AllIcons.Actions.Execute
-        modeCombo.isEnabled = !value
-        modelCombo.isEnabled = !value
+        modeSelector.isEnabled = !value
+        modelSelector.isEnabled = !value
+        updateSendButton()
+    }
+
+    /** Senden-Button: „Senden“, „Stopp“ während eines Laufs, „Weiter“/„Antworten“ während einer Rückfrage. */
+    private fun updateSendButton() {
+        val q = question
+        when {
+            q != null -> {
+                sendButton.text = q.primaryLabel
+                sendButton.icon = AllIcons.Actions.Execute
+                sendButton.toolTipText = if (q.isLast) "Antworten senden (Enter)" else "Nächste Frage (Enter)"
+                sendButton.isEnabled = q.canProceed()
+            }
+            running -> {
+                sendButton.text = "Stopp"
+                sendButton.icon = AllIcons.Actions.Suspend
+                sendButton.toolTipText = "Lauf abbrechen"
+                sendButton.isEnabled = true
+            }
+            else -> {
+                sendButton.text = "Senden"
+                sendButton.icon = AllIcons.Actions.Execute
+                sendButton.toolTipText = "Senden (Enter)"
+                sendButton.isEnabled = true
+            }
+        }
+        stopButton.isVisible = q != null
+    }
+
+    private fun primaryAction() {
+        val q = question
+        when {
+            q != null -> if (!q.proceed()) statusLabel.text = "Option wählen oder eigene Antwort eingeben"
+            running -> onStop()
+            else -> onSend()
+        }
+    }
+
+    /** Zeigt eine Rückfrage des Agenten oberhalb des Textfelds. */
+    fun showQuestion(pending: PendingQuestion, onAnswer: (QuestionResponse) -> Unit) {
+        if (question?.pending?.id == pending.id) return
+        if (question == null) draft = input.text
+        input.text = ""
+        val panel = QuestionPanel(pending, input, onChanged = { updateSendButton() }, onAnswer = { response ->
+            input.text = ""
+            onAnswer(response)
+        })
+        question = panel
+        questionHolder.removeAll()
+        questionHolder.add(panel, BorderLayout.CENTER)
+        questionHolder.isVisible = true
+        input.emptyText.text = QUESTION_PLACEHOLDER
+        attachButton.isVisible = false
+        chips.isVisible = false
+        updateSendButton()
+        revalidate()
+        repaint()
+        input.requestFocusInWindow()
+    }
+
+    /** Entfernt die Rückfrage (beantwortet, übersprungen oder Lauf abgebrochen). */
+    fun hideQuestion(id: String? = null) {
+        val q = question ?: return
+        if (id != null && q.pending.id != id) return
+        question = null
+        questionHolder.removeAll()
+        questionHolder.isVisible = false
+        input.emptyText.text = PLACEHOLDER
+        input.text = draft.orEmpty()
+        draft = null
+        attachButton.isVisible = true
+        updateSendButton()
+        refreshChips()
+        revalidate()
+        repaint()
     }
 
     fun refreshChips() {
         chips.removeAll()
-        for (ref in service.pendingAttachments) {
-            chips.add(AttachmentChip(ref) { service.removeAttachment(ref) })
+        val pending = service.pendingAttachments
+        val active = activeFile
+        if (active != null && includeActiveFile) {
+            val rel = sandbox.relativePath(active)
+            if (pending.none { it.path == rel && it.startLine == null }) {
+                chips.add(FileChip(project, rel, active.name, false, surfaceLevel = 1, suffix = "aktiv",
+                    tooltip = "Aktive Datei – wird automatisch mitgesendet (Pfad, Cursor, Auswahl)",
+                    onRemove = { dismissedActiveFile = active; refreshChips() }))
+            }
         }
-        chips.isVisible = chips.componentCount > 0
+        for (ref in pending) {
+            chips.add(FileChip(project, ref.path, ref.label, ref.isDirectory, surfaceLevel = 1, onRemove = { service.removeAttachment(ref) },
+                icon = if (ref.path == "." || ref.path.isEmpty()) AllIcons.Actions.ProjectDirectory else null))
+        }
+        chips.isVisible = chips.componentCount > 0 && question == null
         chips.revalidate()
-        chips.repaint()
+        card.revalidate()
+        card.repaint()
     }
 
     fun addFile(file: VirtualFile) {
-        val sandbox = ProjectSandbox.get(project)
         if (!sandbox.isReadAllowed(file)) {
             statusLabel.text = "Gesperrt: ${file.name}"
             return
         }
         service.addAttachment(AttachmentRef(sandbox.relativePath(file), isDirectory = file.isDirectory))
+    }
+
+    private fun showAttachMenu() {
+        AttachMenu(
+            project,
+            onAttach = { ref -> service.addAttachment(ref); input.requestFocusInWindow() },
+            onChooseFile = { chooseFile() },
+            onChooseSymbol = { chooseSymbol() },
+        ).show(attachButton)
     }
 
     private fun importFiles(t: Transferable): Boolean {
@@ -171,21 +394,42 @@ class ComposerPanel(
         }, ModalityState.current(), false)
     }
 
-    private class AttachmentChip(ref: AttachmentRef, onRemove: () -> Unit) : JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(2), 0)) {
-        init {
-            isOpaque = true
-            background = JBColor(0xE8EEF7, 0x353B45)
-            border = JBUI.Borders.empty(1, 6, 1, 2)
-            add(JBLabel(ref.label, if (ref.isDirectory) AllIcons.Nodes.Folder else AllIcons.FileTypes.Any_type, JBLabel.LEFT).apply {
-                font = JBFont.small(); toolTipText = ref.path
-            })
-            add(JButton(AllIcons.Actions.Close).apply {
-                isBorderPainted = false; isContentAreaFilled = false; isFocusable = false
-                preferredSize = Dimension(JBUI.scale(16), JBUI.scale(16))
-                toolTipText = "Entfernen"
-                addActionListener { onRemove() }
-            })
-        }
+    /** Symbol suchen und als Zeilenbereich der Datei anhängen. */
+    private fun chooseSymbol() {
+        val disposable = Disposer.newDisposable("OO-Assistant symbol chooser")
+        val popup = ChooseByNamePopup.createPopup(project, GotoSymbolModel2(project, disposable), null as PsiElement?)
+        popup.invoke(object : ChooseByNamePopupComponent.Callback() {
+            override fun elementChosen(element: Any?) {
+                val psi = element as? PsiElement ?: return
+                val ref = runReadActionBlocking {
+                    val file = psi.containingFile?.virtualFile ?: return@runReadActionBlocking null
+                    if (!sandbox.isReadAllowed(file)) return@runReadActionBlocking null
+                    val doc = FileDocumentManager.getInstance().getDocument(file) ?: return@runReadActionBlocking null
+                    val range = psi.textRange ?: return@runReadActionBlocking null
+                    AttachmentRef(sandbox.relativePath(file), doc.getLineNumber(range.startOffset) + 1, doc.getLineNumber(range.endOffset) + 1)
+                }
+                if (ref != null) service.addAttachment(ref) else statusLabel.text = "Symbol nicht anhängbar"
+                input.requestFocusInWindow()
+            }
+
+            override fun onClose() {
+                Disposer.dispose(disposable)
+            }
+        }, ModalityState.current(), false)
+    }
+
+    private fun modeDescription(mode: ChatMode): String = when (mode) {
+        ChatMode.ASK -> "Fragen zum Code, nur lesend"
+        ChatMode.PLAN -> "Umsetzungsplan erstellen, nur lesend"
+        ChatMode.CODE -> "Änderungen umsetzen, mit Review"
+    }
+
+    companion object {
+        private const val MIN_LINES = 2
+        private const val MAX_LINES = 10
+        private const val BAR_INSET = 8
+        private const val PLACEHOLDER = "Nachricht an OO-Assistant…  (@ fügt Kontext hinzu)"
+        private const val QUESTION_PLACEHOLDER = "Eigene Antwort eingeben – oder leer lassen für die gewählte Option"
     }
 }
 
@@ -197,33 +441,5 @@ private class DelegatingTextTransferHandler(private val text: TransferHandler?, 
     override fun getSourceActions(c: JComponent?): Int = text?.getSourceActions(c) ?: NONE
     override fun exportToClipboard(comp: JComponent?, clip: java.awt.datatransfer.Clipboard?, action: Int) {
         text?.exportToClipboard(comp, clip, action)
-    }
-}
-
-/** FlowLayout, das umbricht und die Höhe korrekt meldet. */
-class WrapLayout(align: Int, hgap: Int, vgap: Int) : FlowLayout(align, hgap, vgap) {
-    override fun preferredLayoutSize(target: java.awt.Container): Dimension = layoutSize(target)
-    override fun minimumLayoutSize(target: java.awt.Container): Dimension = layoutSize(target)
-
-    private fun layoutSize(target: java.awt.Container): Dimension {
-        val maxWidth = (target.parent?.width ?: target.width).takeIf { it > 0 } ?: Int.MAX_VALUE
-        val insets = target.insets
-        val available = maxWidth - insets.left - insets.right - hgap * 2
-        var width = 0
-        var height = insets.top + insets.bottom + vgap
-        var rowWidth = 0
-        var rowHeight = 0
-        for (c in target.components.filter { it.isVisible }) {
-            val d = c.preferredSize
-            if (rowWidth + d.width > available && rowWidth > 0) {
-                width = maxOf(width, rowWidth); height += rowHeight + vgap
-                rowWidth = 0; rowHeight = 0
-            }
-            rowWidth += d.width + hgap
-            rowHeight = maxOf(rowHeight, d.height)
-        }
-        width = maxOf(width, rowWidth)
-        height += rowHeight + vgap
-        return Dimension(width + insets.left + insets.right, height)
     }
 }

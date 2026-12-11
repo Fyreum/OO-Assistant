@@ -1,5 +1,6 @@
 package oo.assistant.settings
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.BaseState
 import com.intellij.openapi.components.RoamingType
 import com.intellij.openapi.components.Service
@@ -7,6 +8,7 @@ import com.intellij.openapi.components.SimplePersistentStateComponent
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
+import com.intellij.util.messages.Topic
 
 /** Wie Prompt-Caching-Hinweise an LiteLLM übergeben werden. */
 enum class CacheMode(val label: String) {
@@ -17,6 +19,7 @@ enum class CacheMode(val label: String) {
 }
 
 class AssistantSettingsState : BaseState() {
+    /** Zuletzt in der Chat-Leiste gewähltes Modell (Vorgabe für neue Chats). */
     var chatModel by string("")
     var smallModel by string("")
     var maxIterations by property(40)
@@ -37,6 +40,8 @@ class AssistantSettingsState : BaseState() {
     var commitConvention by string("Conventional Commits (type(scope): subject), Betreffzeile max. 72 Zeichen, danach optional Stichpunkte")
     var historyRetentionDays by property(90)
     var debugLogging by property(false)
+    var chatFontSize by property(14)
+    var codeFontSize by property(13)
 
     companion object {
         val DEFAULT_DENY_PATTERNS = listOf(
@@ -56,6 +61,20 @@ class AssistantSettingsState : BaseState() {
 class AssistantSettings : SimplePersistentStateComponent<AssistantSettingsState>(AssistantSettingsState()) {
     companion object {
         fun get(): AssistantSettingsState = service<AssistantSettings>().state
+
+        /** Benachrichtigt offene Chat-Fenster, z. B. nach Änderung der Schriftgröße. */
+        fun fireChanged() {
+            ApplicationManager.getApplication().messageBus.syncPublisher(AssistantSettingsListener.TOPIC).settingsChanged()
+        }
+    }
+}
+
+fun interface AssistantSettingsListener {
+    fun settingsChanged()
+
+    companion object {
+        @JvmField
+        val TOPIC = Topic.create("OO-Assistant settings", AssistantSettingsListener::class.java)
     }
 }
 
