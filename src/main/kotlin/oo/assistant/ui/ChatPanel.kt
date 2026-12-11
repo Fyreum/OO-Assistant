@@ -79,6 +79,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         onModeChanged = { service.setMode(it) },
         onModelChanged = { selectModel(it) },
         onReasoningChanged = { service.setReasoningEffort(it) },
+        onEscape = { cancelEdit() },
     )
     private val reviewBanner = RoundedPanel(BorderLayout(JBUI.scale(8), 0), ChatTheme.RADIUS, JBColor(0xFFF4D6, 0x3B3626)).apply {
         border = JBUI.Borders.empty(ChatTheme.PAD_V - 2, ChatTheme.PAD_H, ChatTheme.PAD_V - 2, ChatTheme.PAD_V - 2)
@@ -89,6 +90,29 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         border = JBUI.Borders.empty(ChatTheme.PAD_V, ChatTheme.OUTER, 0, ChatTheme.OUTER)
         add(reviewBanner, BorderLayout.CENTER)
     }
+
+    /** Bearbeitung einer früheren Nutzernachricht: Hinweis über der Chat-Leiste. */
+    private val editBanner = RoundedPanel(BorderLayout(JBUI.scale(8), 0), ChatTheme.RADIUS, JBColor(0xFFF4D6, 0x3B3626)).apply {
+        border = JBUI.Borders.empty(ChatTheme.PAD_V - 2, ChatTheme.PAD_H, ChatTheme.PAD_V - 2, ChatTheme.PAD_V - 2)
+    }
+    private val editHolder = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        isVisible = false
+        border = JBUI.Borders.empty(ChatTheme.PAD_V, ChatTheme.OUTER, 0, ChatTheme.OUTER)
+        add(editBanner, BorderLayout.CENTER)
+    }
+
+    /** Laufende Bearbeitung: Index der Nutzernachricht und der vorher im Eingabefeld stehende Entwurf. */
+    private class EditState(
+        val conversationId: String,
+        val index: Int,
+        val draft: String,
+        val draftAttachments: List<oo.assistant.chat.AttachmentRef>,
+        val draftMode: ChatMode,
+    )
+
+    private var editing: EditState? = null
+    private val userViews = HashMap<Int, UserMessageView>()
 
     private var streamingView: AssistantMessageView? = null
     private var pendingStreamText: String? = null
@@ -104,7 +128,11 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         add(JPanel(BorderLayout()).apply {
             background = ChatTheme.background
             border = JBUI.Borders.customLineTop(ChatTheme.cardBorder)
-            add(reviewHolder, BorderLayout.NORTH)
+            add(JPanel(StackLayout(0)).apply {
+                isOpaque = false
+                add(reviewHolder)
+                add(editHolder)
+            }, BorderLayout.NORTH)
             add(composer, BorderLayout.CENTER)
         }, BorderLayout.SOUTH)
 
@@ -210,10 +238,13 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
     private fun send(override: String?) {
         if (service.isRunning) return
+        // Vorgegebener Text (z. B. „Plan umsetzen“) ersetzt keine bearbeitete Nachricht
+        if (override != null) cancelEdit()
+        val edit = editing
         val text = override ?: composer.input.text
         val attachments = service.pendingAttachments
         if (text.isBlank() && attachments.isEmpty()) return
-        COMPACT_COMMAND.matchEntire(text.trim())?.let { match ->
+        if (edit == null) COMPACT_COMMAND.matchEntire(text.trim())?.let { match ->
             service.compact(match.groupValues[1].trim().ifBlank { null })
             if (override == null) composer.input.text = ""
             return
@@ -222,9 +253,103 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         composer.model?.let { service.setModel(it) }
         service.setReasoningEffort(composer.reasoningEffort)
         val editorContext = if (composer.includeActiveFile) editorContext() else null
+        if (edit != null) {
+            // Vor dem Senden beenden: das Kürzen des Verlaufs rendert den Chat neu
+            endEdit()
+            if (!service.send(text, attachments, editorContext, replaceFrom = edit.index)) {
+                startEdit(edit.index, restoreFrom = edit)
+                return
+            }
+            // Den vor dem Bearbeiten begonnenen Entwurf wiederherstellen
+            composer.input.text = edit.draft
+            service.setAttachments(edit.draftAttachments)
+            return
+        }
         service.send(text, attachments, editorContext)
         if (override == null) composer.input.text = ""
         service.clearAttachments()
+    }
+
+    // ------------------------------------------------------------------ Bearbeiten / Fork
+
+    /**
+     * Lädt die Nutzernachricht [index] zum Bearbeiten in das Eingabefeld. Der bisherige Entwurf wird
+     * gemerkt und beim Abbrechen bzw. nach dem Senden wiederhergestellt.
+     */
+    private fun startEdit(index: Int, restoreFrom: EditState? = null) {
+        if (service.isRunning) return
+        val conv = service.current
+        val msg = synchronized(conv) { conv.messages.getOrNull(index) }?.takeIf { it.role == Role.USER } ?: return
+        val previous = restoreFrom ?: editing
+        if (restoreFrom == null && previous?.index == index) {
+            composer.input.requestFocusInWindow()
+            return
+        }
+        editing?.let { userViews[it.index] }?.editing = false
+        editing = EditState(
+            conv.id, index,
+            draft = previous?.draft ?: composer.input.text,
+            draftAttachments = previous?.draftAttachments ?: service.pendingAttachments,
+            draftMode = previous?.draftMode ?: composer.mode,
+        )
+        if (restoreFrom == null) {
+            composer.input.text = msg.display ?: msg.content.orEmpty()
+            service.setAttachments(msg.attachments.filter { !it.hidden }.map { it.copy(contentHash = null) })
+            msg.mode?.let { composer.mode = it; service.setMode(it) }
+        }
+        userViews[index]?.editing = true
+        showEditBanner()
+        composer.input.requestFocusInWindow()
+        composer.input.caretPosition = composer.input.document.length
+    }
+
+    /** Bricht die Bearbeitung ab und stellt den vorherigen Entwurf wieder her. */
+    private fun cancelEdit(): Boolean {
+        val edit = editing ?: return false
+        endEdit()
+        composer.input.text = edit.draft
+        service.setAttachments(edit.draftAttachments)
+        composer.mode = edit.draftMode
+        service.setMode(edit.draftMode)
+        return true
+    }
+
+    private fun endEdit() {
+        editing?.let { userViews[it.index] }?.editing = false
+        editing = null
+        editHolder.isVisible = false
+        editHolder.parent?.revalidate()
+    }
+
+    private fun showEditBanner() {
+        editBanner.removeAll()
+        editBanner.add(JBLabel(AllIcons.General.Warning).apply { verticalAlignment = JBLabel.TOP }, BorderLayout.WEST)
+        editBanner.add(JBLabel(
+            "<html><b>Nachricht bearbeiten</b> – beim Senden wird sie ersetzt und alle darunter liegenden Nachrichten werden gelöscht. " +
+                "Dateiänderungen bleiben erhalten.</html>",
+        ).apply {
+            font = ChatTheme.smallFont()
+            setAllowAutoWrapping(true)
+        }, BorderLayout.CENTER)
+        editBanner.add(FlatButton("Abbrechen", tooltip = "Bearbeitung abbrechen (Esc)", surface = 1) { cancelEdit() }, BorderLayout.EAST)
+        editHolder.isVisible = true
+        editHolder.parent?.revalidate()
+        editBanner.repaint()
+    }
+
+    /** Nach einem Chat-Wechsel bzw. Neuaufbau: Bearbeitung beenden, wenn die Nachricht nicht mehr existiert. */
+    private fun syncEdit() {
+        val edit = editing ?: return
+        val conv = service.current
+        val msg = synchronized(conv) { conv.messages.getOrNull(edit.index) }
+        if (conv.id != edit.conversationId || msg?.role != Role.USER) cancelEdit()
+        else userViews[edit.index]?.editing = true
+    }
+
+    private fun forkAt(index: Int) {
+        if (service.isRunning) return
+        cancelEdit()
+        if (service.fork(index)) composer.statusLabel.text = "Fork erstellt"
     }
 
     private fun selectModel(model: String) {
@@ -274,6 +399,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         messages.removeAll()
         toolOwners.clear()
         questionLogs.clear()
+        userViews.clear()
         streamingView = null
         val conv = service.current
         titleLabel.text = conv.title
@@ -282,7 +408,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         if (model.isNotBlank()) composer.model = model
         updateReasoningLevels()
         if (conv.messages.isEmpty()) messages.add(welcomeView())
-        synchronized(conv) { conv.messages.toList() }.forEach { render(it, live = false) }
+        synchronized(conv) { conv.messages.toList() }.forEachIndexed { i, msg -> render(msg, live = false, index = i) }
         if (!service.isRunning) stopRunningViews()
         messages.revalidate()
         messages.repaint()
@@ -300,13 +426,21 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         add(WrappingHtmlPane().apply { setHtml(MarkdownHtml.plain(hint)) })
     }
 
-    private fun render(msg: ChatMessage, live: Boolean) {
+    private fun render(msg: ChatMessage, live: Boolean, index: Int) {
         when (msg.role) {
             Role.USER -> {
                 if (messages.componentCount == 1 && messages.getComponent(0) !is UserMessageView && service.current.messages.size <= 2) {
                     messages.removeAll()
                 }
-                messages.add(UserMessageView(project, msg.display ?: msg.content.orEmpty(), msg.attachments.filter { !it.hidden }, msg.mode))
+                val view = UserMessageView(
+                    project, msg.display ?: msg.content.orEmpty(), msg.attachments.filter { !it.hidden }, msg.mode,
+                    onEdit = { startEdit(index) },
+                    onFork = { forkAt(index) },
+                    canAct = { !service.isRunning },
+                )
+                view.editing = editing?.index == index
+                userViews[index] = view
+                messages.add(view)
             }
             Role.ASSISTANT -> {
                 val view = streamingView ?: AssistantMessageView(project) { implementPlan() }.also { messages.add(it) }
@@ -381,10 +515,13 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
     private fun onEvent(event: AgentEvent) {
         when (event) {
-            is AgentEvent.ConversationChanged -> renderConversation()
+            is AgentEvent.ConversationChanged -> {
+                renderConversation()
+                syncEdit()
+            }
             is AgentEvent.MessageAdded -> {
                 if (event.message.role == Role.ASSISTANT) flushStream()
-                render(event.message, live = true)
+                render(event.message, live = true, index = event.index)
                 scrollToBottom()
             }
             AgentEvent.StreamStarted -> {
@@ -422,6 +559,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                     composer.quota.refresh()
                     titleLabel.text = service.current.title
                 } else {
+                    cancelEdit()
                     composer.statusLabel.text = "Arbeitet…"
                 }
             }

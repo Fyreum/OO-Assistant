@@ -53,6 +53,8 @@ class ComposerPanel(
     private val onModeChanged: (ChatMode) -> Unit,
     private val onModelChanged: (String) -> Unit,
     private val onReasoningChanged: (ReasoningEffort) -> Unit,
+    /** Esc im Eingabefeld (außerhalb einer Rückfrage), z. B. um das Bearbeiten einer Nachricht abzubrechen. */
+    private val onEscape: () -> Boolean = { false },
 ) : JPanel(BorderLayout(0, JBUI.scale(4))) {
 
     private val service = ChatService.get(project)
@@ -210,6 +212,8 @@ class ComposerPanel(
                 if (e.keyCode == KeyEvent.VK_ENTER && !e.isShiftDown && !e.isControlDown) {
                     e.consume()
                     if (question != null || !running) primaryAction()
+                } else if (e.keyCode == KeyEvent.VK_ESCAPE && question == null && onEscape()) {
+                    e.consume()
                 }
             }
 

@@ -27,6 +27,7 @@ import oo.assistant.agent.RulesLoader
 import oo.assistant.agent.RunHost
 import oo.assistant.llm.LiteLlmClient
 import oo.assistant.llm.ReasoningEffort
+import oo.assistant.llm.Usage
 import oo.assistant.settings.AssistantSettings
 import oo.assistant.tools.ReadCache
 import oo.assistant.tools.ToolRegistry
@@ -92,6 +93,61 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
         if (conv === current) emit(AgentEvent.ConversationChanged(conv.id))
     }
 
+    /**
+     * Erstellt eine Kopie des aktuellen Chats bis einschließlich der Antwort auf die Nutzernachricht [index]
+     * und wechselt in die Kopie. Der ursprüngliche Chat bleibt unverändert.
+     */
+    fun fork(index: Int): Boolean {
+        if (isRunning) return false
+        val source = current
+        val fork = synchronized(source) {
+            val messages = source.messages
+            if (index !in messages.indices || messages[index].role != Role.USER) return false
+            val end = HistoryCuts.turnEnd(messages, index)
+            val copied = messages.subList(0, end).toMutableList()
+            val measured = source.lastPromptMessageCount in 1..end
+            val now = System.currentTimeMillis()
+            source.copy(
+                id = UUID.randomUUID().toString(),
+                title = source.title.removeSuffix(FORK_SUFFIX) + FORK_SUFFIX,
+                createdAt = now,
+                updatedAt = now,
+                messages = copied,
+                compaction = HistoryCuts.lastCompaction(copied),
+                usage = Usage(),
+                lastPromptTokens = if (measured) source.lastPromptTokens else 0,
+                lastPromptMessageCount = if (measured) source.lastPromptMessageCount else 0,
+            )
+        }
+        current = fork
+        persist()
+        emit(AgentEvent.ConversationChanged(fork.id))
+        return true
+    }
+
+    /**
+     * Löscht die Nutzernachricht [index] und alles darunter (inkl. der unmittelbar davor stehenden Hinweise
+     * desselben Sendevorgangs). Eine Komprimierung, die erst danach entstand, wird mit verworfen.
+     */
+    private fun truncateFrom(conv: Conversation, index: Int): Boolean {
+        synchronized(conv) {
+            val messages = conv.messages
+            if (index !in messages.indices || messages[index].role != Role.USER) return false
+            val from = HistoryCuts.turnStart(messages, index)
+            messages.subList(from, messages.size).clear()
+            conv.compaction = HistoryCuts.lastCompaction(messages)
+            if (conv.lastPromptMessageCount > from) {
+                conv.lastPromptTokens = 0
+                conv.lastPromptMessageCount = 0
+            }
+            conv.updatedAt = System.currentTimeMillis()
+        }
+        // Gelöschte Tool-Ergebnisse dürfen nicht mehr als „bereits gelesen“ referenziert werden
+        readCaches[conv.id]?.clear()
+        emit(AgentEvent.ConversationChanged(conv.id))
+        return true
+    }
+
     fun setModel(model: String) {
         current.model = model
     }
@@ -121,6 +177,12 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
         emit(AgentEvent.AttachmentsChanged)
     }
 
+    fun setAttachments(refs: List<AttachmentRef>) {
+        pending.clear()
+        pending.addAll(refs)
+        emit(AgentEvent.AttachmentsChanged)
+    }
+
     fun clearAttachments() {
         pending.clear()
         emit(AgentEvent.AttachmentsChanged)
@@ -128,15 +190,20 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
 
     // ------------------------------------------------------------ Senden
 
-    fun send(text: String, attachments: List<AttachmentRef>, editor: EditorContext?) {
-        if (isRunning || (text.isBlank() && attachments.isEmpty())) return
+    /**
+     * Sendet eine Nutzernachricht. Mit [replaceFrom] wird die bearbeitete Nutzernachricht an diesem Index
+     * samt allen folgenden Nachrichten vorher gelöscht. Liefert `false`, wenn nichts gesendet wurde.
+     */
+    fun send(text: String, attachments: List<AttachmentRef>, editor: EditorContext?, replaceFrom: Int? = null): Boolean {
+        if (isRunning || (text.isBlank() && attachments.isEmpty())) return false
         val conv = current
         val mode = conv.mode
         val model = conv.model.ifBlank { AssistantSettings.get().chatModel.orEmpty() }
         if (model.isBlank()) {
             append(ChatMessage(Role.NOTICE, content = "Kein Modell gewählt. Bitte ein Modell auswählen oder in den Einstellungen festlegen.", isError = true))
-            return
+            return false
         }
+        if (replaceFrom != null && !truncateFrom(conv, replaceFrom)) return false
         conv.model = model
         job = scope.launch {
             emit(AgentEvent.RunStateChanged(true))
@@ -159,6 +226,7 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
                 emit(AgentEvent.RunStateChanged(false))
             }
         }
+        return true
     }
 
     fun stop() {
@@ -315,6 +383,7 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
 
     companion object {
         private val LOG = logger<ChatService>()
+        private const val FORK_SUFFIX = " (Fork)"
         fun get(project: Project): ChatService = project.service()
     }
 }

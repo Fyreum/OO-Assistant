@@ -15,23 +15,70 @@ import oo.assistant.chat.Compaction
 import oo.assistant.llm.ToolCall
 import oo.assistant.tools.ToolResult
 import java.awt.BorderLayout
+import java.awt.Component
+import java.awt.Container
+import java.awt.Dimension
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
 import java.awt.datatransfer.StringSelection
 import javax.swing.Icon
 import javax.swing.JComponent
 import javax.swing.JPanel
+import javax.swing.SwingUtilities
 
-/** Eigene Nachricht: abgerundete, leicht abgesetzte Fläche. */
+/**
+ * Eigene Nachricht: abgerundete, leicht abgesetzte Fläche. Beim Überfahren erscheinen rechts oben
+ * „Bearbeiten“ und „Fork“ (sofern [canAct] gerade erlaubt, z. B. nicht während eines Laufs).
+ */
 class UserMessageView(
     project: Project,
     text: String,
     attachments: List<AttachmentRef>,
     mode: ChatMode?,
+    onEdit: (() -> Unit)? = null,
+    onFork: (() -> Unit)? = null,
+    private val canAct: () -> Boolean = { true },
 ) : RoundedPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER)), ChatTheme.BUBBLE_RADIUS, ChatTheme.bubbleBackground) {
+
+    /** Platz bleibt reserviert, damit das Ein-/Ausblenden der Buttons die Höhe nicht verändert. */
+    private val actions = object : JPanel(HorizontalLayout(JBUI.scale(2))) {
+        var reserved: Dimension? = null
+        override fun getPreferredSize(): Dimension = reserved ?: super.getPreferredSize()
+    }.apply { isOpaque = false }
+
+    private val hover = object : MouseAdapter() {
+        override fun mouseEntered(e: MouseEvent) = showActions(canAct())
+
+        override fun mouseExited(e: MouseEvent) {
+            // Wechsel auf ein Kind löst ebenfalls „exited“ aus – nur beim Verlassen der Blase ausblenden
+            val p = SwingUtilities.convertPoint(e.component, e.point, this@UserMessageView)
+            if (!contains(p)) showActions(false)
+        }
+    }
+
+    /** Wird gerade im Eingabefeld bearbeitet (hervorgehobener Rahmen). */
+    var editing: Boolean = false
+        set(value) {
+            field = value
+            line = if (value) ChatTheme.focusBorder else null
+            repaint()
+        }
+
     init {
         border = JBUI.Borders.empty(ChatTheme.PAD_V + 2, ChatTheme.PAD_H + 2)
-        if (mode != null) {
-            add(JBLabel("Du · ${mode.label}").apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted })
+        val header = JPanel(BorderLayout(JBUI.scale(6), 0)).apply { isOpaque = false }
+        header.add(JBLabel(if (mode != null) "Du · ${mode.label}" else "Du").apply {
+            font = ChatTheme.smallFont()
+            foreground = ChatTheme.muted
+        }, BorderLayout.CENTER)
+        if (onEdit != null) actions.add(FlatButton(icon = AllIcons.Actions.Edit, tooltip = "Nachricht bearbeiten", surface = 2, compact = true, action = onEdit))
+        if (onFork != null) actions.add(FlatButton(icon = AllIcons.Vcs.Branch, tooltip = "Fork: Chat bis hierher kopieren und dort weitermachen", surface = 2, compact = true, action = onFork))
+        if (actions.componentCount > 0) {
+            actions.reserved = actions.preferredSize
+            actions.components.forEach { it.isVisible = false }
+            header.add(actions, BorderLayout.EAST)
         }
+        add(header)
         if (text.isNotBlank()) add(WrappingHtmlPane().apply { setHtml(MarkdownHtml.plain(text)) })
         if (attachments.isNotEmpty()) {
             add(JPanel(WrapLayout(JBUI.scale(4), JBUI.scale(4))).apply {
@@ -42,6 +89,19 @@ class UserMessageView(
                 }
             })
         }
+        if (actions.componentCount > 0) installHover(this)
+    }
+
+    private fun installHover(c: Component) {
+        c.addMouseListener(hover)
+        if (c is Container) c.components.forEach { installHover(it) }
+    }
+
+    private fun showActions(show: Boolean) {
+        if (actions.components.all { it.isVisible == show }) return
+        actions.components.forEach { it.isVisible = show }
+        actions.revalidate()
+        actions.repaint()
     }
 }
 
