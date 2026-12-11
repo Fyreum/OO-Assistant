@@ -68,8 +68,22 @@ object MarkdownHtml {
             val line = m.groupValues[2]
             "<a href=\"oo-file:$path${if (line.isNotEmpty()) ":$line" else ""}\">${m.value}</a>"
         }
-        return html
+        return swingFriendly(html)
     }
+
+    /**
+     * Passt HTML-Konstrukte an, die Swings HTML-Renderer schlecht darstellt: Tabellen ohne Zellabstand
+     * (sonst doppelte Rahmen), Trennlinien als Rahmen statt 3D-Linie, Task-Checkboxen als Zeichen.
+     */
+    private fun swingFriendly(html: String): String = html
+        .replace("<table>", "<table cellspacing=\"0\">")
+        .replace(HR, "<div class=\"hr\">&nbsp;</div>")
+        .replace(CHECKED, "<span class=\"task-done\">☑</span>&nbsp;")
+        .replace(UNCHECKED, "<span class=\"task-open\">☐</span>&nbsp;")
+
+    private val HR = Regex("<hr\\s*/?>")
+    private val CHECKED = Regex("<input type=\"checkbox\" class=\"task-list-item-checkbox\" checked[^>]*>")
+    private val UNCHECKED = Regex("<input type=\"checkbox\" class=\"task-list-item-checkbox\"[^>]*>")
 
     fun plain(text: String): String =
         ChatTheme.document("<p>" + StringUtil.escapeXmlEntities(text.trim()).replace("\n", "<br>") + "</p>")

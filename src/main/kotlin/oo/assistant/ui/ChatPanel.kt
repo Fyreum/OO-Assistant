@@ -110,10 +110,12 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
         titleLabel.font = ChatTheme.boldFont()
         composer.trackActiveFile(this)
+        Disposer.register(this, composer.quota)
         service.addListener(this) { onEvent(it) }
         ApplicationManager.getApplication().messageBus.connect(this).subscribe(AssistantSettingsListener.TOPIC, AssistantSettingsListener {
             titleLabel.font = ChatTheme.boldFont()
             composer.applyFonts()
+            composer.quota.refresh()
             renderConversation()
             updateReviewBanner()
         })
@@ -121,6 +123,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
         renderConversation()
         loadModels()
+        composer.quota.refresh(force = false)
         updateReviewBanner()
         composer.setRunning(service.isRunning)
         service.pendingQuestion?.let { showQuestion(it) }
@@ -416,6 +419,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                     composer.hideQuestion()
                     composer.statusLabel.text = composer.statusLabel.text.takeIf { it.startsWith("Kontext") }
                     updateReviewBanner()
+                    composer.quota.refresh()
                     titleLabel.text = service.current.title
                 } else {
                     composer.statusLabel.text = "Arbeitet…"

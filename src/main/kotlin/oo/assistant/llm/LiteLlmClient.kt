@@ -126,6 +126,12 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
         result
     }
 
+    /** LiteLLM-spezifisch: Verbrauch und Budget des verwendeten API-Keys (ohne `key`-Parameter = eigener Key). */
+    suspend fun keyInfo(): KeyQuota = withContext(Dispatchers.IO) {
+        KeyQuota.parse(sendString(getRoot("/key/info")))
+            ?: throw LlmException("LiteLLM liefert keine Budget-Informationen für diesen Key.")
+    }
+
     /** Liest `supports_<stufe>_reasoning_effort`-Flags (z. B. `supports_xhigh_reasoning_effort`). */
     private fun parseReasoningEfforts(info: JsonObject): Map<ReasoningEffort, Boolean> {
         val result = LinkedHashMap<ReasoningEffort, Boolean>()

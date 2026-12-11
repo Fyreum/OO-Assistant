@@ -113,6 +113,15 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
             render(out.resolve("chat-dark-expanded.png"), expand = true)
             render(out.resolve("question-dark.png"), expand = false, question = true)
             renderComponent(out.resolve("attach-menu-dark.png")) { AttachMenu(project, {}, {}, {}).buildPanel() }
+            for ((name, state) in PREVIEW_QUOTAS) {
+                renderComponent(out.resolve("quota-$name-dark.png")) { QuotaButton().apply { showForPreview(state) }.createPopupContent() }
+            }
+            render(out.resolve("chat-dark-narrow.png"), expand = false, width = 300)
+        }
+        if (switchTheme(dark = true)) renderMarkdown(out.resolve("markdown-dark.png"))
+        if (switchTheme(dark = false)) {
+            renderMarkdown(out.resolve("markdown-light.png"))
+            renderComponent(out.resolve("quota-normal-light.png")) { QuotaButton().apply { showForPreview(PREVIEW_QUOTAS.first().second) }.createPopupContent() }
         }
     }
 
@@ -153,11 +162,32 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
         println("wrote $file")
     }
 
-    private fun render(file: Path, expand: Boolean, question: Boolean = false) {
+    /** Alle Markdown-Elemente in einer HTML-Ansicht (Stylesheet-Kontrolle). */
+    private fun renderMarkdown(file: Path, width: Int = 560) {
+        println(MarkdownHtml.body(MARKDOWN_SAMPLE))
+        val pane = WrappingHtmlPane().apply { setHtml(MarkdownHtml.toHtml(MARKDOWN_SAMPLE)) }
+        val panel = javax.swing.JPanel(StackLayout()).apply {
+            background = ChatTheme.background
+            border = com.intellij.util.ui.JBUI.Borders.empty(ChatTheme.OUTER)
+            add(pane)
+            setSize(width, 2000)
+        }
+        repeat(3) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
+        val height = panel.preferredSize.height
+        panel.setSize(width, height)
+        layoutAll(panel)
+        val image = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
+        val g = image.createGraphics()
+        panel.paint(g)
+        g.dispose()
+        ImageIO.write(image, "png", file.toFile())
+        println("wrote $file")
+    }
+
+    private fun render(file: Path, expand: Boolean, question: Boolean = false, width: Int = 560) {
         val disposable = Disposer.newDisposable()
         try {
             val panel = ChatPanel(project, disposable)
-            val width = 560
             val height = 1250
             val frame = if (!GraphicsEnvironment.isHeadless()) JFrame().apply {
                 isUndecorated = true
@@ -170,6 +200,7 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
                 layoutAll(panel)
                 UIUtil.dispatchAllInvocationEvents()
             }
+            findAll(panel, QuotaButton::class.java).forEach { it.showForPreview(PREVIEW_QUOTAS.first().second); it.repaint() }
             if (question) {
                 val pending = oo.assistant.chat.PendingQuestion("q", listOf(
                     oo.assistant.chat.UserQuestion("Wie soll es weitergehen?", "Weiter", listOf(
@@ -199,7 +230,51 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
     }
 
     companion object {
-        private val QUESTIONS = """{"questions":[
+        private val PREVIEW_QUOTAS = listOf(
+            "normal" to QuotaState.Loaded(oo.assistant.llm.KeyQuota(1.29, 3.0, java.time.Instant.now().plusSeconds(14 * 86400L + 3 * 3600 + 120), "30d", "dev-team"), java.time.Instant.now()),
+            "low" to QuotaState.Loaded(oo.assistant.llm.KeyQuota(2.71, 3.0, java.time.Instant.now().plusSeconds(4 * 3600 + 180), "1mo"), java.time.Instant.now()),
+            "unlimited" to QuotaState.Loaded(oo.assistant.llm.KeyQuota(12.34, null), java.time.Instant.now()),
+            "error" to QuotaState.Failed("LiteLLM-Fehler 401 (API-Key prüfen): Authentication Error, Invalid proxy server token passed."),
+        )
+        private val MARKDOWN_SAMPLE = """
+            # Projektübersicht
+
+            Einleitung mit **fett**, *kursiv*, ~~durchgestrichen~~, `inline code`, einer Datei `src/Service/Invoice.php:42` und einem [Link](https://example.org).
+
+            ## Struktur
+
+            | Bereich | Dateien |
+            |---|---|
+            | `src/lib` (Kern-Code, Komponenten, Server) | ca. 1.083 (Rest nach Abzug der übrigen Bereiche) |
+            | `src/routes` | 48 |
+            | `prisma/` (Schema, 42 Migrationen) | 44 |
+            | Root-Dateien (`package.json`, `README.md`) | 14 |
+
+            ### Listen
+
+            - Erster Punkt
+            - Zweiter Punkt mit `code`
+              - Verschachtelt
+              - Noch einer
+            - Dritter Punkt
+
+            1. Schritt eins
+            2. Schritt zwei
+            3. Schritt drei
+
+            - [x] Erledigt
+            - [ ] Offen
+
+            > Hinweis: Zitate sollten sich klar vom Fließtext absetzen,
+            > auch über mehrere Zeilen.
+
+            ---
+
+            #### Kleine Überschrift
+
+            Abschließender Absatz.
+        """.trimIndent()
+        private val QUESTIONS ="""{"questions":[
             {"question":"Welcher Bereich ist am wichtigsten?","header":"Fokus","multiSelect":false,"options":[
                 {"label":"Architektur","description":"Aufbau und Komponenten"},{"label":"Betrieb","description":"Build und Verteilung"}]},
             {"question":"Wie ausführlich soll die Zusammenfassung sein?","header":"Umfang","multiSelect":false,"options":[

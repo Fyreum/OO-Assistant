@@ -98,27 +98,40 @@ object ChatTheme {
         val fg = ColorUtil.toHtmlColor(foreground)
         val mutedColor = ColorUtil.toHtmlColor(muted)
         val border = ColorUtil.toHtmlColor(cardBorder)
+        val subtle = ColorUtil.toHtmlColor(mix(0.08))
+        val tint = ColorUtil.toHtmlColor(mix(0.045))
+        val quoteBar = ColorUtil.toHtmlColor(mix(0.28))
+        val quoteText = ColorUtil.toHtmlColor(mix(0.85))
         val family = JBFont.label().family
         val mono = editorFontName()
+        // Swing-CSS kennt kein border-collapse: Zellen zeichnen nur rechts/unten, die Tabelle oben/links.
         return """
             body { font-family: '$family'; font-size: ${pt(1.0)}; color: $fg; margin: 0; }
             p { margin-top: 0; margin-bottom: ${px(8)}; }
-            h1 { font-size: ${pt(1.35)}; font-weight: bold; margin-top: ${px(14)}; margin-bottom: ${px(6)}; }
-            h2 { font-size: ${pt(1.2)}; font-weight: bold; margin-top: ${px(14)}; margin-bottom: ${px(6)}; }
-            h3 { font-size: ${pt(1.08)}; font-weight: bold; margin-top: ${px(10)}; margin-bottom: ${px(4)}; }
-            h4, h5, h6 { font-size: ${pt(1.0)}; font-weight: bold; margin-top: ${px(10)}; margin-bottom: ${px(4)}; }
+            strong, b { font-weight: bold; }
+            em, i { font-style: italic; }
+            .user-del, del, s { text-decoration: line-through; }
+            h1 { font-size: ${pt(1.4)}; font-weight: bold; margin-top: ${px(16)}; margin-bottom: ${px(8)}; padding-bottom: ${px(4)}; border-bottom: 1px solid $subtle; }
+            h2 { font-size: ${pt(1.22)}; font-weight: bold; margin-top: ${px(16)}; margin-bottom: ${px(6)}; }
+            h3 { font-size: ${pt(1.08)}; font-weight: bold; margin-top: ${px(12)}; margin-bottom: ${px(4)}; }
+            h4, h5, h6 { font-size: ${pt(1.0)}; font-weight: bold; margin-top: ${px(10)}; margin-bottom: ${px(4)}; color: $mutedColor; }
             ul, ol { margin-top: 0; margin-bottom: ${px(8)}; margin-left: ${px(18)}; margin-left-ltr: ${px(18)}; padding-left: 0; }
             li { margin-top: 0; margin-bottom: ${px(3)}; }
             li p { margin-top: 0; margin-bottom: 0; }
             li ul, li ol { margin-top: ${px(3)}; margin-bottom: 0; }
-            code { font-family: '$mono'; font-size: ${pt(0.92)}; background-color: ${ColorUtil.toHtmlColor(inlineCodeBackground)}; }
-            pre { font-family: '$mono'; font-size: ${pt(0.92)}; margin-top: 0; margin-bottom: ${px(8)}; }
+            li.task-list-item { list-style-type: none; }
+            .task-done { color: ${ColorUtil.toHtmlColor(link)}; }
+            .task-open { color: $mutedColor; }
+            code { font-family: '$mono'; font-size: ${pt(0.9)}; background-color: ${ColorUtil.toHtmlColor(inlineCodeBackground)}; }
+            pre { font-family: '$mono'; font-size: ${pt(0.9)}; margin-top: 0; margin-bottom: ${px(8)}; }
             a { color: ${ColorUtil.toHtmlColor(link)}; text-decoration: none; }
-            blockquote { margin-top: 0; margin-bottom: ${px(8)}; margin-left: 0; padding-left: ${px(10)}; border-left: ${px(3)} solid $border; color: $mutedColor; }
-            table { border-collapse: collapse; margin-bottom: ${px(8)}; }
-            th, td { border: 1px solid $border; padding: ${px(3)} ${px(8)}; }
-            th { font-weight: bold; }
-            hr { border-top: 1px solid $border; margin-top: ${px(8)}; margin-bottom: ${px(8)}; }
+            blockquote { margin-top: 0; margin-bottom: ${px(8)}; margin-left: 0; margin-right: 0; padding: ${px(6)} ${px(10)}; border-left: ${px(3)} solid $quoteBar; background-color: $tint; color: $quoteText; }
+            blockquote p { margin-bottom: ${px(4)}; }
+            table { margin-top: ${px(2)}; margin-bottom: ${px(10)}; border-top: 1px solid $border; border-left: 1px solid $border; }
+            th, td { border-right: 1px solid $border; border-bottom: 1px solid $border; padding: ${px(4)} ${px(8)}; text-align: left; vertical-align: top; }
+            th { font-weight: bold; background-color: $subtle; }
+            tr.intellij-row-even td { background-color: $tint; }
+            div.hr { font-size: 1pt; margin-top: ${px(4)}; margin-bottom: ${px(6)}; border-top: 1px solid $border; }
             p.first, h1.first, h2.first, h3.first, h4.first, h5.first, h6.first, ul.first, ol.first, table.first, blockquote.first { margin-top: 0; }
         """.trimIndent()
     }

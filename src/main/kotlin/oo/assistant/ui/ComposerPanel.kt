@@ -98,6 +98,8 @@ class ComposerPanel(
     )
 
     val statusLabel = JBLabel()
+    /** Budget des API-Keys (rechts in der Optionsleiste). */
+    val quota = QuotaButton()
     private val chips = JPanel(WrapLayout(JBUI.scale(4), JBUI.scale(4))).apply {
         isOpaque = false
         border = JBUI.Borders.empty(ChatTheme.PAD_V, ChatTheme.PAD_H - 2, 0, ChatTheme.PAD_H - 2)
@@ -177,17 +179,22 @@ class ComposerPanel(
         card.add(scroll, BorderLayout.CENTER)
         card.add(bar, BorderLayout.SOUTH)
 
-        // Unter der Karte: Modus + Modell + Reasoning links (Text bündig mit dem Eingabetext), Status rechts
+        // Unter der Karte: Modus + Modell + Reasoning links (Text bündig mit dem Eingabetext), Status und Budget rechts.
+        // Die Auswahl-Buttons liegen in der Mitte und werden bei schmalem Fenster ausgeblendet abgeschnitten;
+        // das Budget-Icon bleibt immer am rechten Rand stehen.
         val options = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
             isOpaque = false
-            border = JBUI.Borders.empty(0, ChatTheme.PAD_H - 4, 0, ChatTheme.PAD_H - 8)
-            add(JPanel(com.intellij.ui.components.panels.HorizontalLayout(JBUI.scale(2))).apply {
-                isOpaque = false
+            border = JBUI.Borders.empty(0, ChatTheme.PAD_H - 4, 0, BAR_INSET - 4)
+            add(FadingRow(JBUI.scale(2)).apply {
                 add(modeSelector)
                 add(modelSelector)
                 add(reasoningSelector)
-            }, BorderLayout.WEST)
-            add(statusLabel.apply { border = JBUI.Borders.emptyRight(8) }, BorderLayout.EAST)
+            }, BorderLayout.CENTER)
+            add(JPanel(com.intellij.ui.components.panels.HorizontalLayout(JBUI.scale(4), javax.swing.SwingConstants.CENTER)).apply {
+                isOpaque = false
+                add(statusLabel)
+                add(quota)
+            }, BorderLayout.EAST)
         }
         add(card, BorderLayout.CENTER)
         add(options, BorderLayout.SOUTH)
@@ -477,5 +484,36 @@ private class DelegatingTextTransferHandler(private val text: TransferHandler?, 
     override fun getSourceActions(c: JComponent?): Int = text?.getSourceActions(c) ?: NONE
     override fun exportToClipboard(comp: JComponent?, clip: java.awt.datatransfer.Clipboard?, action: Int) {
         text?.exportToClipboard(comp, clip, action)
+    }
+}
+
+/**
+ * Horizontale Zeile, die bei Platzmangel rechts abgeschnitten wird; der Übergang wird
+ * mit einem Verlauf in die Hintergrundfarbe ausgeblendet.
+ */
+private class FadingRow(gap: Int) : JPanel(com.intellij.ui.components.panels.HorizontalLayout(gap)) {
+    init {
+        isOpaque = false
+    }
+
+    override fun getMinimumSize(): Dimension = Dimension(0, super.getMinimumSize().height)
+
+    override fun paintChildren(g: java.awt.Graphics) {
+        super.paintChildren(g)
+        if (preferredSize.width <= width || width <= 0) return
+        val fade = minOf(JBUI.scale(FADE), width)
+        val g2 = g.create() as java.awt.Graphics2D
+        try {
+            val bg = ChatTheme.background
+            val transparent = java.awt.Color(bg.red, bg.green, bg.blue, 0)
+            g2.paint = java.awt.GradientPaint((width - fade).toFloat(), 0f, transparent, width.toFloat(), 0f, bg)
+            g2.fillRect(width - fade, 0, fade, height)
+        } finally {
+            g2.dispose()
+        }
+    }
+
+    private companion object {
+        const val FADE = 28
     }
 }
