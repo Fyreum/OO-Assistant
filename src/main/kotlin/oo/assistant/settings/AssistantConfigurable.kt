@@ -8,6 +8,7 @@ import com.intellij.openapi.ui.DialogPanel
 import com.intellij.ui.components.JBPasswordField
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.Cell
 import com.intellij.ui.dsl.builder.COLUMNS_LARGE
 import com.intellij.ui.dsl.builder.bindIntText
 import com.intellij.ui.dsl.builder.bindIntValue
@@ -17,8 +18,10 @@ import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.columns
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.ui.dsl.builder.rows
+import com.intellij.ui.dsl.builder.selected
 import oo.assistant.llm.LiteLlmClient
 import javax.swing.DefaultComboBoxModel
+import javax.swing.JCheckBox
 
 /** Einstellungen › Tools › OO-Assistant */
 class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
@@ -56,7 +59,7 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
                 row("Kleines Modell:") {
                     comboBox(smallModels).applyToComponent { isEditable = true }
                         .bindItem({ s.smallModel.orEmpty() }, { s.smallModel = it.orEmpty() }).columns(COLUMNS_LARGE)
-                        .comment("Für Commit-Messages, Chat-Titel und Zusammenfassungen. Leer = aktuelles Chat-Modell.")
+                        .comment("Für Commit-Messages, Chat-Titel und Kontext-Komprimierung (z. B. ein Haiku-Modell). Leer = aktuelles Chat-Modell.")
                 }
                 row("Max. Ausgabe-Tokens:") { intTextField(256..200_000).bindIntText(s::maxOutputTokens) }
                 row("Kontextgröße (Fallback):") {
@@ -75,7 +78,15 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
             group("Agent") {
                 row("Max. Schritte pro Lauf:") { intTextField(1..500).bindIntText(s::maxIterations) }
                 row("Timeout pro Anfrage (s):") { intTextField(10..3600).bindIntText(s::requestTimeoutSeconds) }
-                row("Zusammenfassen ab (% Kontext):") { intTextField(30..95).bindIntText(s::compactionThresholdPercent) }
+                lateinit var autoCompactBox: Cell<JCheckBox>
+                row {
+                    autoCompactBox = checkBox("Kontext automatisch komprimieren").bindSelected(s::autoCompact)
+                        .comment("Ältere Nachrichten werden vom kleinen Modell zusammengefasst; manuell jederzeit per <code>/compact [Fokus]</code>.")
+                }
+                row("Komprimieren ab (% Kontext):") {
+                    intTextField(30..95).bindIntText(s::compactionThresholdPercent)
+                        .comment("Bezogen auf das Kontextfenster abzüglich Antwort-Reserve.")
+                }.enabledIf(autoCompactBox.selected)
                 row("Große Datei ab (Zeilen):") { intTextField(50..10_000).bindIntText(s::largeFileLineThreshold) }
                 row("Lesefenster (Zeilen):") { intTextField(20..2_000).bindIntText(s::readWindowLines) }
                 row("Max. Zeichen pro Tool-Ergebnis:") { intTextField(2_000..200_000).bindIntText(s::maxToolResultChars) }

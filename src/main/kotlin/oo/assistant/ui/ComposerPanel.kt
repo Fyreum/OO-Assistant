@@ -28,6 +28,7 @@ import oo.assistant.chat.ChatMode
 import oo.assistant.chat.ChatService
 import oo.assistant.chat.PendingQuestion
 import oo.assistant.chat.QuestionResponse
+import oo.assistant.llm.ReasoningEffort
 import oo.assistant.sandbox.ProjectSandbox
 import java.awt.BorderLayout
 import java.awt.Dimension
@@ -42,7 +43,7 @@ import javax.swing.ScrollPaneConstants
 import javax.swing.TransferHandler
 
 /**
- * Eingabebereich: Karte mit Anhängen, Text, Plus-Menü und Senden; darunter Modus, Modell und Status.
+ * Eingabebereich: Karte mit Anhängen, Text, Plus-Menü und Senden; darunter Modus, Modell, Reasoning und Status.
  * Die aktive Editor-Datei wird automatisch als Kontext mitgesendet (als Chip sichtbar, wegklickbar).
  */
 class ComposerPanel(
@@ -51,6 +52,7 @@ class ComposerPanel(
     private val onStop: () -> Unit,
     private val onModeChanged: (ChatMode) -> Unit,
     private val onModelChanged: (String) -> Unit,
+    private val onReasoningChanged: (ReasoningEffort) -> Unit,
 ) : JPanel(BorderLayout(0, JBUI.scale(4))) {
 
     private val service = ChatService.get(project)
@@ -82,6 +84,18 @@ class ComposerPanel(
         emptyText = "Keine Modelle geladen – LiteLLM-Verbindung in den Einstellungen prüfen.",
         onSelect = { onModelChanged(it) },
     ).apply { toolTipText = "Chat-Modell (über LiteLLM)" }
+
+    /** Vom gewählten Modell unterstützte Reasoning-Stufen („Standard“ ist immer dabei). */
+    private var reasoningLevels: List<ReasoningEffort> = listOf(ReasoningEffort.DEFAULT)
+
+    private val reasoningSelector = SelectorButton(
+        initial = ReasoningEffort.DEFAULT,
+        placeholder = ReasoningEffort.DEFAULT.label,
+        items = { reasoningLevels },
+        label = { it.label },
+        description = { it.description },
+        onSelect = { onReasoningChanged(it) },
+    )
 
     val statusLabel = JBLabel()
     private val chips = JPanel(WrapLayout(JBUI.scale(4), JBUI.scale(4))).apply {
@@ -118,6 +132,12 @@ class ComposerPanel(
         get() = modelSelector.selected
         set(value) {
             modelSelector.selected = value?.takeIf { it.isNotBlank() }
+        }
+
+    var reasoningEffort: ReasoningEffort
+        get() = reasoningSelector.selected ?: ReasoningEffort.DEFAULT
+        set(value) {
+            reasoningSelector.selected = value
         }
 
     init {
@@ -157,7 +177,7 @@ class ComposerPanel(
         card.add(scroll, BorderLayout.CENTER)
         card.add(bar, BorderLayout.SOUTH)
 
-        // Unter der Karte: Modus + Modell links (Text bündig mit dem Eingabetext), Status rechts
+        // Unter der Karte: Modus + Modell + Reasoning links (Text bündig mit dem Eingabetext), Status rechts
         val options = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
             isOpaque = false
             border = JBUI.Borders.empty(0, ChatTheme.PAD_H - 4, 0, ChatTheme.PAD_H - 8)
@@ -165,12 +185,14 @@ class ComposerPanel(
                 isOpaque = false
                 add(modeSelector)
                 add(modelSelector)
+                add(reasoningSelector)
             }, BorderLayout.WEST)
             add(statusLabel.apply { border = JBUI.Borders.emptyRight(8) }, BorderLayout.EAST)
         }
         add(card, BorderLayout.CENTER)
         add(options, BorderLayout.SOUTH)
         applyFonts()
+        updateReasoningSelector()
 
         input.addFocusListener(object : FocusAdapter() {
             override fun focusGained(e: FocusEvent) { card.line = ChatTheme.focusBorder; card.repaint() }
@@ -237,10 +259,11 @@ class ComposerPanel(
     /** Schriften nach Änderung der Einstellungen neu setzen. */
     fun applyFonts() {
         input.font = ChatTheme.font()
-        for (c in listOf(modeSelector, modelSelector, sendButton, statusLabel)) c.font = ChatTheme.smallFont()
+        for (c in listOf(modeSelector, modelSelector, reasoningSelector, sendButton, statusLabel)) c.font = ChatTheme.smallFont()
         question?.applyFonts()
         modeSelector.foreground = ChatTheme.foreground
         modelSelector.foreground = ChatTheme.foreground
+        reasoningSelector.foreground = ChatTheme.foreground
         sendButton.foreground = ChatTheme.foreground
         statusLabel.foreground = ChatTheme.muted
         refreshChips()
@@ -252,10 +275,23 @@ class ComposerPanel(
         models = list
     }
 
+    /** Setzt die vom aktuellen Modell unterstützten Stufen; nur „Standard“ → Auswahl deaktiviert. */
+    fun setReasoningLevels(levels: List<ReasoningEffort>) {
+        reasoningLevels = levels.ifEmpty { listOf(ReasoningEffort.DEFAULT) }
+        updateReasoningSelector()
+    }
+
+    private fun updateReasoningSelector() {
+        val selectable = reasoningLevels.size > 1
+        reasoningSelector.isEnabled = !running && selectable
+        reasoningSelector.toolTipText = if (selectable) "Reasoning-Aufwand" else "Reasoning-Aufwand – das gewählte Modell bietet keine einstellbaren Stufen"
+    }
+
     fun setRunning(value: Boolean) {
         running = value
         modeSelector.isEnabled = !value
         modelSelector.isEnabled = !value
+        updateReasoningSelector()
         updateSendButton()
     }
 

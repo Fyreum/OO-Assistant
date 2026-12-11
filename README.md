@@ -11,6 +11,10 @@ Der vollständige Entwurf steht in [PLAN.md](PLAN.md).
 - **Chat** mit Streaming, Markdown und Codeblöcken (Syntax-Highlighting, Kopieren, an Cursor einfügen).
 - **Modi:** *Ask* (Fragen + lesende Tools), *Plan* (Umsetzungsplan + lesende Tools, Button „Plan umsetzen“),
   *Code* (Implementierung + schreibende Tools).
+- **Reasoning-Aufwand:** Auswahl neben dem Modell (Vorgabe „Standard“ = nichts senden, Vorgabe des Modells).
+  Angeboten werden nur Stufen, die das Modell unterstützt – aus der LiteLLM-Modellinfo (`supports_reasoning`,
+  `supports_<stufe>_reasoning_effort`) bzw. bekannten Modellfamilien (GPT-5.x, o-Serie, Claude ≥ 3.7, Gemini ≥ 2.5).
+  Gesendet wird `reasoning_effort`; bei Claude werden Thinking-Blöcke in Tool-Schleifen korrekt zurückgegeben.
 - **Anhänge:** Dateien/Ordner/Auswahl per `@`, Drag & Drop, Kontextmenü „Zum Chat hinzufügen“
   (`Strg+Alt+Shift+A`). Geänderte Anhänge werden beim nächsten Senden automatisch neu eingelesen.
 - **Tools** (in-process, nur innerhalb des Projektordners): Datei-Outline/Fenster/Symbol lesen, Suche im Index
@@ -27,6 +31,11 @@ Der vollständige Entwurf steht in [PLAN.md](PLAN.md).
 - **Commit-Message** aus dem Diff der ausgewählten Änderungen mit dem kleinen Modell (Button im Commit-Dialog).
 - **Projektregeln** aus Markdown (`.oo-assistant/rules.md`, optional `AGENTS.md`).
 - **Chat-Verlauf** pro Projekt (lokal im IDE-Systemverzeichnis, mit Aufbewahrungsfrist).
+- **Kontext-Komprimierung** (angelehnt an Codex/Claude Code, die T3 Code ansteuert): Ab der eingestellten Schwelle
+  (Standard 80 % des Kontextfensters abzüglich Antwort-Reserve) fasst das kleine Modell (z. B. Haiku) den älteren
+  Verlauf strukturiert zusammen. Wörtlich erhalten bleiben der laufende Turn, frühere Nutzernachrichten (bis ~20k Tokens)
+  und die Liste gelesener/geänderter Dateien. Meldet der Provider einen Kontextüberlauf, wird einmal komprimiert und
+  erneut gesendet. Manuell per Button oder `/compact [Fokus]`; im Chat markiert eine aufklappbare Grenze die Zusammenfassung.
 - **Prompt-Caching:** stabiler Prompt-Präfix, Anthropic-Cache-Breakpoints bzw. OpenAI `prompt_cache_key`,
   einmalige Kompaktierung statt laufender Kürzung; Cache-Trefferquote wird im Chat angezeigt.
 
@@ -72,6 +81,7 @@ Ergebnis: `build/distributions/OO-Assistant-<version>.zip`.
    URL und Key werden im Passwortspeicher der IDE (PasswordSafe) abgelegt, nicht in Konfigurationsdateien.
 2. Kleines Modell (Titel, Kompaktierung, Commit-Messages) auswählen. Das Chat-Modell wird direkt in der
    Eingabeleiste des Chats gewählt (mit Suchfilter); die letzte Wahl gilt als Vorgabe für neue Chats.
+   Daneben wird der Reasoning-Aufwand gewählt (Standard: „Standard“); er gilt pro Chat.
 3. Optional Schriftgrößen (Chat/Code, Abschnitt „Darstellung“), Cache-Modus, Token-Limits, Deny-Listen und
    Commit-Konventionen anpassen. Schriftgrößen wirken sofort auf offene Chat-Fenster.
 4. *Settings → Tools → OO-Assistant → Projekt*: Pfad der Regeldatei, projektspezifische Deny-Listen.

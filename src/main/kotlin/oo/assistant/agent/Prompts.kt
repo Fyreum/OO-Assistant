@@ -71,10 +71,31 @@ object Prompts {
     const val IMPLEMENT_PLAN = "Setze den obigen Plan jetzt vollständig um."
 
     val COMPACTION = """
-        Summarize the following conversation between a user and a coding agent so that the agent can seamlessly continue.
-        Keep: the user's goals and requirements, decisions made, important findings about the code (with exact file paths,
-        symbol names and line numbers), files that were changed and how, the current state, and open tasks/next steps.
-        Omit raw tool output and pleasantries. Write in the language of the conversation. Use compact Markdown bullet points.
+        You compact the history of a conversation between a user and a coding agent working in a JetBrains IDE.
+        Your summary REPLACES the transcript you are given: the agent will continue the work with only your summary,
+        the user's earlier messages and the most recent messages. Anything you leave out is lost, so be precise and
+        prefer concrete facts (exact file paths, class/method names, line numbers, error messages, decisions) over prose.
+
+        First think in an <analysis> block: go through the transcript chronologically and note every explicit user
+        request, decision, change, error and fix. Then write the final summary in a <summary> block with exactly
+        these sections:
+
+        1. Primary request and intent: everything the user explicitly asked for, in detail.
+        2. Key technical concepts: frameworks, patterns and conventions that matter for the task.
+        3. Files and code sections: every file that was examined, created or modified, with why it matters and what
+           was changed. Include short code snippets only where they are essential to continue.
+        4. Errors and fixes: problems encountered, how they were fixed, and user feedback on them.
+        5. Problem solving: what was solved and any ongoing investigation.
+        6. User feedback and preferences: corrections, constraints and preferences the user expressed
+           (quote them; this is critical so the agent does not repeat mistakes).
+        7. Pending tasks: what the user asked for that is not done yet.
+        8. Current work: precisely what was being worked on right before this summary, with file names and state.
+        9. Next step: the next step that directly follows from the user's most recent request, if any. Quote the
+           relevant part of the latest request verbatim. Do not invent new tasks.
+
+        If the transcript starts with an earlier summary, merge it into your summary - nothing from it may be lost
+        unless it became obsolete. Omit raw tool output, pleasantries and things that turned out to be irrelevant.
+        Write the summary in the language of the conversation (usually German). Use compact Markdown.
     """.trimIndent()
 
     const val TITLE = "Gib einen kurzen, prägnanten Titel (max. 6 Wörter, keine Anführungszeichen) für dieses Gespräch zurück. Nur den Titel."

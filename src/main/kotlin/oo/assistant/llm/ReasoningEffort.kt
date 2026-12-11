@@ -1,0 +1,86 @@
+package oo.assistant.llm
+
+/**
+ * Reasoning-Aufwand, wie ihn LiteLLM als `reasoning_effort` annimmt und je Provider übersetzt
+ * (OpenAI direkt, Anthropic/Gemini als Thinking-Budget bzw. Effort).
+ * [DEFAULT] sendet nichts – dann gilt die Vorgabe des Modells bzw. der Proxy-Konfiguration.
+ */
+enum class ReasoningEffort(val label: String, val apiValue: String?, val description: String) {
+    DEFAULT("Standard", null, "Vorgabe des Modells"),
+    NONE("Aus", "none", "kein Reasoning"),
+    MINIMAL("Minimal", "minimal", "sehr kurzes Nachdenken"),
+    LOW("Niedrig", "low", "schnell, wenig Nachdenken"),
+    MEDIUM("Mittel", "medium", "ausgewogen"),
+    HIGH("Hoch", "high", "gründlich, langsamer"),
+    XHIGH("Sehr hoch", "xhigh", "sehr gründlich"),
+    MAX("Maximal", "max", "maximaler Aufwand"),
+    ;
+
+    override fun toString(): String = label
+
+    companion object {
+        fun fromApiValue(value: String): ReasoningEffort? = entries.firstOrNull { it.apiValue == value.lowercase() }
+    }
+}
+
+/**
+ * Ermittelt, welche Reasoning-Stufen ein Modell unterstützt.
+ * Quellen (in dieser Reihenfolge): LiteLLM-Modellinfo (`supports_reasoning`, `supports_<stufe>_reasoning_effort`)
+ * und bekannte Modellfamilien anhand des Namens (Alias oder zugrunde liegendes Modell).
+ * Unbekannte Modelle ohne Reasoning-Kennzeichnung bekommen nur „Standard“ – ein unbekannter Parameter
+ * würde sonst je nach Proxy-Konfiguration zu einem Fehler führen.
+ */
+object ReasoningSupport {
+    private val BASE = setOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH)
+
+    fun levels(model: String?, info: ModelInfo?): List<ReasoningEffort> {
+        if (model.isNullOrBlank() || info?.supportsReasoning == false) return listOf(ReasoningEffort.DEFAULT)
+        val named = byName(info?.underlyingModel) ?: byName(model)
+        val flags = info?.reasoningEfforts.orEmpty()
+        val supported = HashSet<ReasoningEffort>()
+        when {
+            !named.isNullOrEmpty() -> supported += named
+            info?.supportsReasoning == true || flags.values.any { it } -> supported += BASE
+        }
+        for ((level, ok) in flags) if (ok) supported += level else supported -= level
+        return ReasoningEffort.entries.filter { it == ReasoningEffort.DEFAULT || it in supported }
+    }
+
+    /** Behält [effort], wenn das Modell die Stufe kann, sonst „Standard“. */
+    fun sanitize(effort: ReasoningEffort, levels: List<ReasoningEffort>): ReasoningEffort =
+        if (effort in levels) effort else ReasoningEffort.DEFAULT
+
+    /**
+     * Stufen bekannter Modellfamilien; leere Menge = bekanntes Modell ohne Reasoning, null = unbekannt.
+     */
+    internal fun byName(name: String?): Set<ReasoningEffort>? {
+        if (name.isNullOrBlank()) return null
+        val n = name.lowercase().substringAfterLast('/')
+        GPT5.find(n)?.let { m ->
+            val minor = m.groupValues[1].toIntOrNull() ?: 0
+            return when {
+                "chat" in n -> emptySet()
+                Regex("""(^|-)pro($|-)""").containsMatchIn(n.substringAfter(m.value)) -> setOf(ReasoningEffort.HIGH)
+                "codex" in n -> BASE + if (minor >= 2 || "max" in n) setOf(ReasoningEffort.XHIGH) else emptySet()
+                minor == 0 -> BASE + ReasoningEffort.MINIMAL
+                minor == 1 -> BASE + ReasoningEffort.NONE
+                else -> BASE + ReasoningEffort.NONE + ReasoningEffort.XHIGH
+            }
+        }
+        if (O_SERIES.containsMatchIn(n)) return BASE
+        if (Regex("""(^|[^a-z0-9])gpt-(3|4)""").containsMatchIn(n)) return emptySet()
+        if ("claude" in n) return if (OLD_CLAUDE.containsMatchIn(n)) emptySet() else BASE
+        GEMINI.find(n)?.let { m ->
+            val major = m.groupValues[1].toInt()
+            val minor = m.groupValues[2].toIntOrNull() ?: 0
+            return if (major >= 3 || (major == 2 && minor >= 5)) BASE else emptySet()
+        }
+        return null
+    }
+
+    private val GPT5 = Regex("""gpt-5(?:\.(\d+))?""")
+    private val O_SERIES = Regex("""(^|[^a-z0-9])o[134](-mini|-pro)?([^a-z0-9]|$)""")
+    /** Claude-Modelle vor 3.7 haben kein Extended Thinking. */
+    private val OLD_CLAUDE = Regex("""claude-(instant|2|3)([.-](?!7)|$)""")
+    private val GEMINI = Regex("""gemini-(\d+)(?:\.(\d+))?""")
+}

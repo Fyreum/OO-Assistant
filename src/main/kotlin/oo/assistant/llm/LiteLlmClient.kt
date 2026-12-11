@@ -109,18 +109,35 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
             val e = entry as? JsonObject ?: continue
             val name = e.str("model_name") ?: continue
             val info = e["model_info"] as? JsonObject
+            val underlying = (e["litellm_params"] as? JsonObject)?.str("model")
             val existing = result[name]
             val parsed = ModelInfo(
                 name = name,
                 maxInputTokens = info?.int("max_input_tokens") ?: info?.int("max_tokens"),
                 maxOutputTokens = info?.int("max_output_tokens"),
-                supportsFunctionCalling = (info?.get("supports_function_calling") as? JsonPrimitive)?.booleanOrNull,
-                provider = info?.str("litellm_provider") ?: (e["litellm_params"] as? JsonObject)?.str("model")?.substringBefore('/'),
+                supportsFunctionCalling = info?.bool("supports_function_calling"),
+                provider = info?.str("litellm_provider") ?: underlying?.substringBefore('/'),
+                supportsReasoning = info?.bool("supports_reasoning"),
+                reasoningEfforts = info?.let(::parseReasoningEfforts).orEmpty(),
+                underlyingModel = underlying,
             )
             if (existing == null || (existing.maxInputTokens == null && parsed.maxInputTokens != null)) result[name] = parsed
         }
         result
     }
+
+    /** Liest `supports_<stufe>_reasoning_effort`-Flags (z. B. `supports_xhigh_reasoning_effort`). */
+    private fun parseReasoningEfforts(info: JsonObject): Map<ReasoningEffort, Boolean> {
+        val result = LinkedHashMap<ReasoningEffort, Boolean>()
+        for (key in info.keys) {
+            val level = REASONING_FLAG.matchEntire(key)?.groupValues?.get(1) ?: continue
+            val effort = ReasoningEffort.fromApiValue(level) ?: continue
+            info.bool(key)?.let { result[effort] = it }
+        }
+        return result
+    }
+
+    private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
 
     // ---------------------------------------------------------------- HTTP
 
@@ -215,6 +232,7 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
     companion object {
         private val LOG = logger<LiteLlmClient>()
         private const val MAX_ATTEMPTS = 3
+        private val REASONING_FLAG = Regex("supports_([a-z]+)_reasoning_effort")
 
         @Volatile
         private var client: HttpClient? = null

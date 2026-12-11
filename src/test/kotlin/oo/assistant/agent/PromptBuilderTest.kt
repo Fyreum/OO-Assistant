@@ -12,6 +12,7 @@ import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.Compaction
 import oo.assistant.chat.Conversation
 import oo.assistant.chat.Role
+import oo.assistant.llm.ThinkingBlock
 import oo.assistant.llm.ToolCall
 import oo.assistant.settings.CacheMode
 import org.junit.Assert.assertEquals
@@ -114,5 +115,29 @@ class PromptBuilderTest {
             else -> "null"
         }
         JsonObject(obj + ("content" to JsonPrimitive(text))).toString()
+    }
+
+    @Test
+    fun `reasoning effort is only sent when chosen`() {
+        val plain = PromptBuilder(CacheMode.NONE, false).build(conversation(), "m", tools, 1000, null)
+        assertFalse(plain.body.containsKey("reasoning_effort"))
+        val high = PromptBuilder(CacheMode.NONE, false).build(conversation(), "m", tools, 1000, null, reasoningEffort = "high")
+        assertEquals("high", high.body["reasoning_effort"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `thinking blocks are sent back only for anthropic models`() {
+        val conv = conversation()
+        conv.messages += ChatMessage(
+            Role.ASSISTANT, content = "", toolCalls = listOf(ToolCall("t2", "read_file", "{}")),
+            thinkingBlocks = listOf(ThinkingBlock(thinking = "denken", signature = "sig")),
+        )
+        conv.messages += ChatMessage(Role.TOOL, content = "ok", toolCallId = "t2", toolName = "read_file")
+        val withThinking = PromptBuilder(CacheMode.ANTHROPIC, false, sendThinking = true).build(conv, "claude", tools, 1000, null)
+        val blocks = withThinking.body["messages"]!!.jsonArray.mapNotNull { it.jsonObject["thinking_blocks"] }
+        assertEquals(1, blocks.size)
+        assertEquals("sig", blocks[0].jsonArray[0].jsonObject["signature"]!!.jsonPrimitive.content)
+        val without = PromptBuilder(CacheMode.OPENAI, false).build(conv, "gpt", tools, 1000, null)
+        assertFalse(without.body.toString().contains("thinking_blocks"))
     }
 }

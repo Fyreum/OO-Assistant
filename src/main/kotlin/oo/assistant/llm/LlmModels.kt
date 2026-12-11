@@ -24,11 +24,25 @@ data class Usage(
     )
 }
 
+/**
+ * Thinking-Block eines Anthropic-Modells (über LiteLLM als `thinking_blocks`).
+ * Muss bei Tool-Schleifen mit aktivem Thinking unverändert (inkl. Signatur) zurückgeschickt werden.
+ */
+@Serializable
+data class ThinkingBlock(
+    val type: String = "thinking",
+    val thinking: String? = null,
+    val signature: String? = null,
+    /** Nur `redacted_thinking`: verschlüsselter Inhalt. */
+    val data: String? = null,
+)
+
 data class CompletionResult(
     val content: String,
     val toolCalls: List<ToolCall>,
     val finishReason: String?,
     val usage: Usage?,
+    val thinkingBlocks: List<ThinkingBlock> = emptyList(),
 )
 
 data class ModelInfo(
@@ -37,6 +51,12 @@ data class ModelInfo(
     val maxOutputTokens: Int?,
     val supportsFunctionCalling: Boolean?,
     val provider: String?,
+    /** `supports_reasoning` aus der LiteLLM-Modellinfo (null = unbekannt). */
+    val supportsReasoning: Boolean? = null,
+    /** Explizite Angaben `supports_<stufe>_reasoning_effort` (z. B. none, minimal, xhigh). */
+    val reasoningEfforts: Map<ReasoningEffort, Boolean> = emptyMap(),
+    /** Zugrunde liegendes Modell aus `litellm_params.model`, z. B. `anthropic/claude-sonnet-4-5`. */
+    val underlyingModel: String? = null,
 )
 
 class LlmException(message: String, val statusCode: Int? = null, cause: Throwable? = null) : RuntimeException(message, cause)

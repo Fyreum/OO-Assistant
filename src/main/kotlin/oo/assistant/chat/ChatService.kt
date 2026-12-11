@@ -20,13 +20,16 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import oo.assistant.agent.AgentEvent
 import oo.assistant.agent.AgentRunner
+import oo.assistant.agent.ContextManager
 import oo.assistant.agent.ProjectContextBuilder
 import oo.assistant.agent.Prompts
 import oo.assistant.agent.RulesLoader
 import oo.assistant.agent.RunHost
 import oo.assistant.llm.LiteLlmClient
+import oo.assistant.llm.ReasoningEffort
 import oo.assistant.settings.AssistantSettings
 import oo.assistant.tools.ReadCache
+import oo.assistant.tools.ToolRegistry
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -60,7 +63,11 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
 
     fun newChat() {
         if (isRunning) return
-        current = Conversation(model = current.model.ifBlank { AssistantSettings.get().chatModel.orEmpty() }, mode = current.mode)
+        current = Conversation(
+            model = current.model.ifBlank { AssistantSettings.get().chatModel.orEmpty() },
+            mode = current.mode,
+            reasoningEffort = current.reasoningEffort,
+        )
         emit(AgentEvent.ConversationChanged(current.id))
     }
 
@@ -87,6 +94,10 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
 
     fun setModel(model: String) {
         current.model = model
+    }
+
+    fun setReasoningEffort(effort: ReasoningEffort) {
+        current.reasoningEffort = effort
     }
 
     fun setMode(mode: ChatMode) {
@@ -152,6 +163,41 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
 
     fun stop() {
         job?.cancel()
+    }
+
+    /**
+     * Manuelle Komprimierung (Button bzw. `/compact [Fokus]`): fasst den bisherigen Verlauf mit dem kleinen
+     * Modell zusammen; die nächste Nachricht startet mit Zusammenfassung statt vollem Verlauf.
+     */
+    fun compact(instructions: String?) {
+        if (isRunning) return
+        val conv = current
+        if (conv.messages.none { it.role == Role.USER }) {
+            append(ChatMessage(Role.NOTICE, content = "Nichts zu komprimieren – der Chat ist noch leer."))
+            return
+        }
+        val model = conv.model.ifBlank { AssistantSettings.get().chatModel.orEmpty() }
+        if (model.isBlank()) {
+            append(ChatMessage(Role.NOTICE, content = "Kein Modell gewählt.", isError = true))
+            return
+        }
+        job = scope.launch {
+            emit(AgentEvent.RunStateChanged(true))
+            try {
+                val client = withContext(Dispatchers.IO) { LiteLlmClient.fromSettings() }
+                val overhead = ContextManager.overheadTokens(conv.frozenContext, ToolRegistry.definitions(ToolRegistry.tools(project)))
+                val done = ContextManager.runCompaction(conv, this@ChatService, client, model, overhead, manual = true, instructions = instructions)
+                if (done != null) readCaches[conv.id]?.clear()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LOG.warn("Komprimierung fehlgeschlagen", e)
+                append(ChatMessage(Role.NOTICE, content = "Fehler: ${e.message}", isError = true))
+            } finally {
+                persist()
+                emit(AgentEvent.RunStateChanged(false))
+            }
+        }
     }
 
     /** Prüft, ob sich die Regeln seit dem Chat-Start geändert haben. */

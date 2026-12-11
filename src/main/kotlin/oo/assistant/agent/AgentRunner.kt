@@ -23,6 +23,7 @@ import oo.assistant.chat.UserQuestion
 import oo.assistant.llm.LiteLlmClient
 import oo.assistant.llm.LlmException
 import oo.assistant.llm.ModelCatalog
+import oo.assistant.llm.ReasoningSupport
 import oo.assistant.llm.StreamAccumulator
 import oo.assistant.llm.ToolCall
 import oo.assistant.sandbox.AccessDeniedException
@@ -69,11 +70,33 @@ class AgentRunner(
         val toolsByName = tools.associateBy { it.name }
         val toolDefinitions = ToolRegistry.definitions(tools)
         val maxInput = catalog.maxInputTokens(model)
-        val cacheMode = PromptBuilder.effectiveCacheMode(settings.cacheMode, model, catalog.info(model)?.provider)
-        val builder = PromptBuilder(cacheMode, settings.anthropicLongCacheTtl)
+        val info = catalog.info(model)
+        val cacheMode = PromptBuilder.effectiveCacheMode(settings.cacheMode, model, info?.provider)
+        val anthropic = PromptBuilder.isAnthropic(info?.underlyingModel ?: model, info?.provider)
+        val builder = PromptBuilder(cacheMode, settings.anthropicLongCacheTtl, sendThinking = anthropic)
+        // Gewählte Stufe nur senden, wenn das Modell sie (laut geladenem Katalog) kann
+        val reasoningEffort = conversation.reasoningEffort
+            .takeIf { catalog.models.isEmpty() || it in ReasoningSupport.levels(model, info) }
+            ?.apiValue
         val changes = ChangeTracker.get(project)
         val sandbox = ProjectSandbox.get(project)
         var pendingCalls: List<ToolCall> = emptyList()
+        val overhead = ContextManager.overheadTokens(conversation.frozenContext, toolDefinitions)
+        val window = ContextManager.Window(maxInput, settings.maxOutputTokens)
+        var compactionFailures = 0
+        var overflowRetried = false
+
+        suspend fun compactNow(): Boolean {
+            val done = ContextManager.runCompaction(conversation, host, client, model, overhead, manual = false, runId = runId) != null
+            if (done) {
+                readCache.clear()
+                previousBreakpoint = null
+                compactionFailures = 0
+            } else {
+                compactionFailures++
+            }
+            return done
+        }
 
         try {
             var iteration = 0
@@ -83,33 +106,45 @@ class AgentRunner(
                     host.append(ChatMessage(Role.NOTICE, content = "Maximale Anzahl Agenten-Schritte (${settings.maxIterations}) erreicht. Mit „Weiter“ fortsetzen.", runId = runId))
                     break
                 }
-                if (ContextManager.needsCompaction(conversation, maxInput, settings.compactionThresholdPercent)) {
-                    host.emit(AgentEvent.Status("Verlauf wird zusammengefasst…"))
-                    val compactModel = settings.smallModel?.takeIf { it.isNotBlank() } ?: model
-                    if (ContextManager.compact(conversation, client, compactModel, maxInput)) {
-                        readCache.clear()
-                        previousBreakpoint = null
-                        host.append(ChatMessage(Role.NOTICE, content = "Älterer Verlauf wurde zusammengefasst, um im Kontextlimit zu bleiben.", runId = runId))
+                if (settings.autoCompact && compactionFailures < ContextManager.MAX_CONSECUTIVE_FAILURES &&
+                    ContextManager.needsCompaction(conversation, window, settings.compactionThresholdPercent, overhead)
+                ) {
+                    if (!compactNow() && compactionFailures >= ContextManager.MAX_CONSECUTIVE_FAILURES) {
+                        host.append(ChatMessage(Role.NOTICE, content = "Automatische Komprimierung für diesen Lauf ausgesetzt (wiederholt fehlgeschlagen).", runId = runId, isError = true))
                     }
-                    host.emit(AgentEvent.Status(null))
                 }
 
-                val built = builder.build(conversation, model, toolDefinitions, settings.maxOutputTokens, previousBreakpoint)
-                previousBreakpoint = built.lastMessageIndex
+                val built = builder.build(conversation, model, toolDefinitions, settings.maxOutputTokens, previousBreakpoint, reasoningEffort)
                 host.emit(AgentEvent.StreamStarted)
                 val streamed = StringBuilder()
-                val result = client.streamChat(built.body) { delta ->
-                    streamed.append(delta)
-                    host.emit(AgentEvent.StreamDelta(streamed.toString()))
+                val result = try {
+                    client.streamChat(built.body) { delta ->
+                        streamed.append(delta)
+                        host.emit(AgentEvent.StreamDelta(streamed.toString()))
+                    }
+                } catch (e: LlmException) {
+                    // Reaktiv (wie Codex/Claude Code): Kontext übergelaufen → einmal komprimieren und erneut senden
+                    if (overflowRetried || streamed.isNotEmpty() || !ContextManager.isContextOverflow(e)) throw e
+                    overflowRetried = true
+                    LOG.info("Kontextüberlauf gemeldet – komprimiere und wiederhole: ${e.message}")
+                    if (!compactNow()) throw e
+                    iteration--
+                    continue
                 }
+                overflowRetried = false
+                previousBreakpoint = built.lastMessageIndex
+                val assistant = ChatMessage(
+                    Role.ASSISTANT, content = result.content, toolCalls = result.toolCalls, runId = runId, mode = mode,
+                    thinkingBlocks = result.thinkingBlocks,
+                )
+                pendingCalls = result.toolCalls
+                host.append(assistant)
                 result.usage?.let { usage ->
                     conversation.usage = conversation.usage + usage
                     conversation.lastPromptTokens = usage.promptTokens + usage.completionTokens
+                    conversation.lastPromptMessageCount = conversation.messages.size
                     host.emit(AgentEvent.UsageUpdated(usage, conversation.lastPromptTokens, maxInput))
                 }
-                val assistant = ChatMessage(Role.ASSISTANT, content = result.content, toolCalls = result.toolCalls, runId = runId, mode = mode)
-                pendingCalls = result.toolCalls
-                host.append(assistant)
 
                 if (result.toolCalls.isEmpty()) {
                     if (result.finishReason == "length") {

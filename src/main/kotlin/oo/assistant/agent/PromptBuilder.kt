@@ -24,6 +24,8 @@ import oo.assistant.settings.CacheMode
 class PromptBuilder(
     private val cacheMode: CacheMode,
     private val longTtl: Boolean,
+    /** Thinking-Blöcke früherer Antworten mitsenden (nur Anthropic-Modelle verstehen sie). */
+    private val sendThinking: Boolean = false,
 ) {
     data class Built(val body: JsonObject, val lastMessageIndex: Int)
 
@@ -33,6 +35,8 @@ class PromptBuilder(
         tools: JsonArray,
         maxTokens: Int,
         previousBreakpoint: Int?,
+        /** LiteLLM `reasoning_effort` (z. B. "high"); null = Vorgabe des Modells. */
+        reasoningEffort: String? = null,
     ): Built {
         val anthropic = cacheMode == CacheMode.ANTHROPIC
         val messages = mutableListOf<JsonObject>()
@@ -69,6 +73,7 @@ class PromptBuilder(
                 put("tool_choice", "auto")
             }
             put("max_tokens", maxTokens)
+            if (reasoningEffort != null) put("reasoning_effort", reasoningEffort)
             if (cacheMode == CacheMode.OPENAI) put("prompt_cache_key", "oo-" + conversation.id)
         }
         return Built(body, lastIndex)
@@ -80,13 +85,15 @@ class PromptBuilder(
      */
     fun sendableHistory(conversation: Conversation): List<ChatMessage> {
         val compaction = conversation.compaction
-        val source = conversation.messages.withIndex()
+        val all = synchronized(conversation) { conversation.messages.toList() }
+        val source = all.withIndex()
             .filter { compaction == null || it.index >= compaction.keepFromIndex }
             .map { it.value }
             .filter { it.sentToModel }
         val result = mutableListOf<ChatMessage>()
         if (compaction != null) {
-            result += ChatMessage(Role.USER, content = "[Zusammenfassung des bisherigen Gesprächs]\n" + compaction.summary, createdAt = 0)
+            // Wie Codex: Zusammenfassung als User-Nachricht mit festem Präfix; der Text ist deterministisch (Cache-Präfix)
+            result += ChatMessage(Role.USER, content = ContextManager.summaryMessage(compaction), createdAt = 0)
         }
         var i = 0
         while (i < source.size) {
@@ -131,6 +138,16 @@ class PromptBuilder(
                 put("role", "assistant")
                 val text = msg.content.orEmpty()
                 if (text.isEmpty()) put("content", JsonNull) else put("content", content(text, breakpoint && msg.toolCalls.isEmpty()))
+                if (sendThinking && msg.thinkingBlocks.isNotEmpty()) {
+                    put("thinking_blocks", buildJsonArray {
+                        for (block in msg.thinkingBlocks) add(buildJsonObject {
+                            put("type", block.type)
+                            block.thinking?.let { put("thinking", it) }
+                            block.signature?.let { put("signature", it) }
+                            block.data?.let { put("data", it) }
+                        })
+                    })
+                }
                 if (msg.toolCalls.isNotEmpty()) {
                     put("tool_calls", buildJsonArray {
                         for (call in msg.toolCalls) add(buildJsonObject {
@@ -166,13 +183,19 @@ class PromptBuilder(
     }
 
     companion object {
+        /** Claude-Modell (direkt oder über Bedrock/Vertex) – versteht `cache_control` und Thinking-Blöcke. */
+        fun isAnthropic(model: String, provider: String?): Boolean {
+            val m = model.lowercase()
+            return "claude" in m || "anthropic" in m || provider?.lowercase() == "anthropic"
+        }
+
         /** Ermittelt die Caching-Strategie aus Einstellung, Modellname und LiteLLM-Provider. */
         fun effectiveCacheMode(setting: CacheMode, model: String, provider: String?): CacheMode {
             if (setting != CacheMode.AUTO) return setting
             val m = model.lowercase()
             val p = provider?.lowercase().orEmpty()
             return when {
-                "claude" in m || "anthropic" in m || p == "anthropic" -> CacheMode.ANTHROPIC
+                isAnthropic(model, provider) -> CacheMode.ANTHROPIC
                 Regex("(^|[/-])(gpt|o1|o3|o4|openai|azure)").containsMatchIn(m) || p == "openai" || p == "azure" -> CacheMode.OPENAI
                 else -> CacheMode.NONE
             }

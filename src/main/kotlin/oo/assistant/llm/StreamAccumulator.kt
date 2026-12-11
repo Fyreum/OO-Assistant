@@ -19,8 +19,11 @@ class StreamAccumulator {
     private val toolCalls = sortedMapOf<Int, PartialToolCall>()
     private var finishReason: String? = null
     private var usage: Usage? = null
+    private val thinking = mutableListOf<PartialThinking>()
     var done: Boolean = false
         private set
+
+    private class PartialThinking(val type: String, val text: StringBuilder = StringBuilder(), var signature: String? = null, var data: String? = null)
 
     private class PartialToolCall(var id: String = "", var name: String = "", val arguments: StringBuilder = StringBuilder())
 
@@ -63,12 +66,32 @@ class StreamAccumulator {
                 fn.str("arguments")?.let { partial.arguments.append(it) }
             }
         }
+        (delta["thinking_blocks"] as? JsonArray)?.forEach { acceptThinking(it as? JsonObject ?: return@forEach) }
         val text = delta.str("content")
         if (!text.isNullOrEmpty()) {
             content.append(text)
             return text
         }
         return null
+    }
+
+    /**
+     * LiteLLM streamt Thinking-Blöcke stückweise (Text-Deltas, am Ende die Signatur).
+     * Ein Block ist abgeschlossen, sobald er eine Signatur hat; danach beginnt ein neuer.
+     */
+    private fun acceptThinking(block: JsonObject) {
+        val type = block.str("type") ?: "thinking"
+        if (type == "redacted_thinking") {
+            thinking += PartialThinking(type, data = block.str("data"))
+            return
+        }
+        val text = block.str("thinking").orEmpty()
+        val signature = block.str("signature")?.takeIf { it.isNotEmpty() }
+        if (text.isEmpty() && signature == null) return
+        val current = thinking.lastOrNull()?.takeIf { it.type == "thinking" && it.signature == null }
+            ?: PartialThinking("thinking").also { thinking += it }
+        current.text.append(text)
+        if (signature != null) current.signature = signature
     }
 
     fun result(): CompletionResult = CompletionResult(
@@ -79,6 +102,14 @@ class StreamAccumulator {
         },
         finishReason = finishReason,
         usage = usage,
+        // Ohne Signatur bzw. Inhalt wären die Blöcke beim Zurücksenden ungültig
+        thinkingBlocks = thinking.mapNotNull { t ->
+            when {
+                t.type == "redacted_thinking" -> t.data?.let { ThinkingBlock(type = t.type, data = it) }
+                t.signature != null -> ThinkingBlock(thinking = t.text.toString(), signature = t.signature)
+                else -> null
+            }
+        },
     )
 
     companion object {

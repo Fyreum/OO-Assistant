@@ -30,6 +30,7 @@ class AssistantSettingsState : BaseState() {
     var largeFileLineThreshold by property(300)
     var readWindowLines by property(300)
     var maxReadWindowLines by property(500)
+    var autoCompact by property(true)
     var compactionThresholdPercent by property(80)
     var cacheMode by enum(CacheMode.AUTO)
     var anthropicLongCacheTtl by property(true)

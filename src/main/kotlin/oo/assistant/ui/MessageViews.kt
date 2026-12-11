@@ -11,6 +11,7 @@ import com.intellij.util.ui.JBUI
 import oo.assistant.chat.AttachmentRef
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.ChatMode
+import oo.assistant.chat.Compaction
 import oo.assistant.llm.ToolCall
 import oo.assistant.tools.ToolResult
 import java.awt.BorderLayout
@@ -56,6 +57,52 @@ class NoticeView(text: String, isError: Boolean) : JPanel(BorderLayout(JBUI.scal
         add(WrappingHtmlPane().apply {
             setHtml(MarkdownHtml.plain(text).replace("<body>", "<body style=\"color: ${com.intellij.ui.ColorUtil.toHtmlColor(if (isError) ChatTheme.error else ChatTheme.muted)}\">"))
         }, BorderLayout.CENTER)
+    }
+}
+
+/**
+ * Grenze einer Kontext-Komprimierung: alles darüber geht nur noch als Zusammenfassung an das Modell.
+ * Klick klappt die Zusammenfassung auf.
+ */
+class CompactionView(project: Project, text: String, compaction: Compaction) : JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER))) {
+    private val chevron = JBLabel(AllIcons.General.ChevronRight)
+    private val details = RoundedPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER)), ChatTheme.RADIUS, ChatTheme.cardBackground).apply {
+        isVisible = false
+        border = JBUI.Borders.empty(ChatTheme.PAD_V, ChatTheme.PAD_H)
+    }
+
+    init {
+        isOpaque = false
+        val header = RoundedPanel(BorderLayout(JBUI.scale(6), 0), ChatTheme.RADIUS, fill = null).apply {
+            border = JBUI.Borders.empty(ChatTheme.PAD_V - 4, 2)
+            add(JPanel(HorizontalLayout(JBUI.scale(6))).apply {
+                isOpaque = false
+                add(chevron)
+                add(JBLabel(AllIcons.Actions.Collapseall))
+            }, BorderLayout.WEST)
+            add(JBLabel(text).apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }, BorderLayout.CENTER)
+            add(JBLabel(compaction.model.orEmpty()).apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }, BorderLayout.EAST)
+        }
+        header.toolTipText = "Ältere Nachrichten werden ab hier nur noch als Zusammenfassung an das Modell gesendet."
+        header.onClick(onHover = { header.fill = if (it) ChatTheme.surface(1) else null; header.repaint() }) { toggle() }
+        add(header)
+
+        details.add(JBLabel("Zusammenfassung #${compaction.number}").apply { font = ChatTheme.boldFont() })
+        details.add(WrappingHtmlPane { FileLinks.open(project, it) }.apply { setHtml(MarkdownHtml.toHtml(compaction.summary)) })
+        if (compaction.changedFiles.isNotEmpty()) {
+            details.add(WrappingHtmlPane { FileLinks.open(project, it) }.apply {
+                setHtml(MarkdownHtml.toHtml("**Geänderte Dateien:** " + compaction.changedFiles.joinToString(", ") { "`$it`" }))
+            })
+        }
+        add(details)
+    }
+
+    private fun toggle() {
+        details.isVisible = !details.isVisible
+        chevron.icon = if (details.isVisible) AllIcons.General.ChevronDown else AllIcons.General.ChevronRight
+        revalidate()
+        repaint()
+        (parent as? JComponent)?.revalidate()
     }
 }
 

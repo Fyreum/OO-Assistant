@@ -40,6 +40,7 @@ import oo.assistant.chat.Role
 import oo.assistant.chat.UserQuestions
 import oo.assistant.tools.AskUserTool
 import oo.assistant.llm.ModelCatalog
+import oo.assistant.llm.ReasoningSupport
 import oo.assistant.llm.StreamAccumulator
 import oo.assistant.llm.ToolCall
 import oo.assistant.sandbox.ProjectSandbox
@@ -77,6 +78,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         onStop = { service.stop() },
         onModeChanged = { service.setMode(it) },
         onModelChanged = { selectModel(it) },
+        onReasoningChanged = { service.setReasoningEffort(it) },
     )
     private val reviewBanner = RoundedPanel(BorderLayout(JBUI.scale(8), 0), ChatTheme.RADIUS, JBColor(0xFFF4D6, 0x3B3626)).apply {
         border = JBUI.Borders.empty(ChatTheme.PAD_V - 2, ChatTheme.PAD_H, ChatTheme.PAD_V - 2, ChatTheme.PAD_V - 2)
@@ -137,6 +139,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             add(action("Verlauf", AllIcons.Vcs.History) { showHistory() })
             add(action("Chat umbenennen", AllIcons.Actions.Edit) { renameChat() })
             add(action("Chat löschen", AllIcons.Actions.GC) { deleteChat() })
+            add(action("Kontext komprimieren (/compact)", AllIcons.Actions.Collapseall) { service.compact(null) })
             addSeparator()
             add(action("Projektregeln neu laden", AllIcons.Actions.Refresh) { reloadRules() })
             add(action("Regeldatei öffnen/anlegen", AllIcons.Actions.MenuOpen) { RulesFile.openOrCreate(project) })
@@ -207,8 +210,14 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         val text = override ?: composer.input.text
         val attachments = service.pendingAttachments
         if (text.isBlank() && attachments.isEmpty()) return
+        COMPACT_COMMAND.matchEntire(text.trim())?.let { match ->
+            service.compact(match.groupValues[1].trim().ifBlank { null })
+            if (override == null) composer.input.text = ""
+            return
+        }
         service.setMode(composer.mode)
         composer.model?.let { service.setModel(it) }
+        service.setReasoningEffort(composer.reasoningEffort)
         val editorContext = if (composer.includeActiveFile) editorContext() else null
         service.send(text, attachments, editorContext)
         if (override == null) composer.input.text = ""
@@ -218,6 +227,23 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private fun selectModel(model: String) {
         service.setModel(model)
         AssistantSettings.get().chatModel = model
+        updateReasoningLevels()
+    }
+
+    /**
+     * Bietet nur die Reasoning-Stufen an, die das gewählte Modell unterstützt. Kann das Modell die Stufe des Chats
+     * nicht, fällt die Auswahl auf „Standard“ zurück. Solange der Modellkatalog noch lädt, wird nichts verworfen.
+     */
+    private fun updateReasoningLevels() {
+        val catalog = ModelCatalog.get()
+        val model = composer.model
+        val current = service.current.reasoningEffort
+        var levels = ReasoningSupport.levels(model, model?.let { catalog.info(it) })
+        if (catalog.models.isEmpty() && current !in levels) levels = (levels + current).sortedBy { it.ordinal }
+        val effort = ReasoningSupport.sanitize(current, levels)
+        composer.setReasoningLevels(levels)
+        composer.reasoningEffort = effort
+        if (effort != current) service.setReasoningEffort(effort)
     }
 
     private fun implementPlan() {
@@ -251,6 +277,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         composer.mode = conv.mode
         val model = conv.model.ifBlank { AssistantSettings.get().chatModel.orEmpty() }
         if (model.isNotBlank()) composer.model = model
+        updateReasoningLevels()
         if (conv.messages.isEmpty()) messages.add(welcomeView())
         synchronized(conv) { conv.messages.toList() }.forEach { render(it, live = false) }
         if (!service.isRunning) stopRunningViews()
@@ -306,7 +333,10 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                     questionLogs[id]?.setResult(result, onlyIfMissing = live)
                 }
             }
-            Role.NOTICE -> messages.add(NoticeView(msg.content.orEmpty(), msg.isError))
+            Role.NOTICE -> {
+                val compaction = msg.compaction
+                messages.add(if (compaction != null) CompactionView(project, msg.content.orEmpty(), compaction) else NoticeView(msg.content.orEmpty(), msg.isError))
+            }
         }
         messages.revalidate()
     }
@@ -355,6 +385,9 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 scrollToBottom()
             }
             AgentEvent.StreamStarted -> {
+                // Wiederholte Anfrage (z. B. nach Komprimierung): leere Ansicht des Fehlversuchs entfernen
+                streamingView?.let { if (pendingStreamText.isNullOrBlank()) messages.remove(it) }
+                pendingStreamText = null
                 val view = AssistantMessageView(project) { implementPlan() }
                 streamingView = view
                 messages.add(view)
@@ -470,6 +503,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                     composer.model = target
                     service.setModel(target)
                 }
+                updateReasoningLevels()
             } catch (e: Exception) {
                 composer.statusLabel.text = "Modelle nicht ladbar"
                 composer.statusLabel.toolTipText = e.message
@@ -480,5 +514,10 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     override fun dispose() {
         streamTimer.stop()
         uiScope.cancel()
+    }
+
+    private companion object {
+        /** `/compact [Fokus]` – manuelle Komprimierung mit optionalen Anweisungen (wie in Claude Code). */
+        val COMPACT_COMMAND = Regex("""^/(?:compact|komprimieren)(?:\s+([\s\S]*))?$""", RegexOption.IGNORE_CASE)
     }
 }

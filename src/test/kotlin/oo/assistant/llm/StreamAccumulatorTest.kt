@@ -55,4 +55,23 @@ class StreamAccumulatorTest {
     fun `error inside stream throws`() {
         StreamAccumulator().acceptLine("""data: {"error":{"message":"Budget exceeded"}}""")
     }
+
+    @Test
+    fun `collects streamed thinking blocks with signature`() {
+        val acc = StreamAccumulator()
+        listOf(
+            """data: {"choices":[{"delta":{"reasoning_content":"Erst ","thinking_blocks":[{"type":"thinking","thinking":"Erst "}]}}]}""",
+            """data: {"choices":[{"delta":{"reasoning_content":"lesen.","thinking_blocks":[{"type":"thinking","thinking":"lesen."}]}}]}""",
+            """data: {"choices":[{"delta":{"thinking_blocks":[{"type":"thinking","thinking":"","signature":"sig1"}]}}]}""",
+            """data: {"choices":[{"delta":{"thinking_blocks":[{"type":"redacted_thinking","data":"enc"}]}}]}""",
+            """data: {"choices":[{"delta":{"thinking_blocks":[{"type":"thinking","thinking":"ohne Signatur"}]}}]}""",
+            """data: {"choices":[{"delta":{"content":"Ok"},"finish_reason":"stop"}]}""",
+        ).forEach { acc.acceptLine(it) }
+        val r = acc.result()
+        assertEquals("Ok", r.content)
+        assertEquals(
+            listOf(ThinkingBlock(thinking = "Erst lesen.", signature = "sig1"), ThinkingBlock(type = "redacted_thinking", data = "enc")),
+            r.thinkingBlocks,
+        )
+    }
 }
