@@ -1,0 +1,242 @@
+package oo.assistant.agent
+
+import com.intellij.openapi.application.EDT
+import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.Messages
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import oo.assistant.changes.ChangeTracker
+import oo.assistant.chat.ChatMessage
+import oo.assistant.chat.ChatMode
+import oo.assistant.chat.Conversation
+import oo.assistant.chat.Role
+import oo.assistant.llm.LiteLlmClient
+import oo.assistant.llm.LlmException
+import oo.assistant.llm.ModelCatalog
+import oo.assistant.llm.StreamAccumulator
+import oo.assistant.llm.ToolCall
+import oo.assistant.sandbox.AccessDeniedException
+import oo.assistant.sandbox.ProjectSandbox
+import oo.assistant.sandbox.ToolInputException
+import oo.assistant.settings.AssistantSettings
+import oo.assistant.tools.AgentTool
+import oo.assistant.tools.ReadCache
+import oo.assistant.tools.ToolAccess
+import oo.assistant.tools.ToolContext
+import oo.assistant.tools.ToolRegistry
+import oo.assistant.tools.ToolResult
+import oo.assistant.tools.ToolSupport
+
+/** Schnittstelle zum ChatService (Verlauf + UI-Ereignisse). */
+interface RunHost {
+    fun append(message: ChatMessage)
+    fun emit(event: AgentEvent)
+    fun persist()
+}
+
+/**
+ * Agenten-Schleife: LLM ↔ Tools, bis das Modell ohne Tool-Calls antwortet, das Iterationslimit
+ * erreicht ist oder der Nutzer abbricht.
+ */
+class AgentRunner(
+    private val project: Project,
+    private val conversation: Conversation,
+    private val mode: ChatMode,
+    private val model: String,
+    private val readCache: ReadCache,
+    private val host: RunHost,
+) {
+    private val settings = AssistantSettings.get()
+    private val catalog = ModelCatalog.get()
+    private var previousBreakpoint: Int? = null
+
+    suspend fun run() {
+        val runId = ++conversation.runCounter
+        val client = withContext(Dispatchers.IO) { LiteLlmClient.fromSettings() }
+        val tools = ToolRegistry.tools(project)
+        val toolsByName = tools.associateBy { it.name }
+        val toolDefinitions = ToolRegistry.definitions(tools)
+        val maxInput = catalog.maxInputTokens(model)
+        val cacheMode = PromptBuilder.effectiveCacheMode(settings.cacheMode, model, catalog.info(model)?.provider)
+        val builder = PromptBuilder(cacheMode, settings.anthropicLongCacheTtl)
+        val changes = ChangeTracker.get(project)
+        val sandbox = ProjectSandbox.get(project)
+        var pendingCalls: List<ToolCall> = emptyList()
+
+        try {
+            var iteration = 0
+            while (true) {
+                iteration++
+                if (iteration > settings.maxIterations) {
+                    host.append(ChatMessage(Role.NOTICE, content = "Maximale Anzahl Agenten-Schritte (${settings.maxIterations}) erreicht. Mit „Weiter“ fortsetzen.", runId = runId))
+                    break
+                }
+                if (ContextManager.needsCompaction(conversation, maxInput, settings.compactionThresholdPercent)) {
+                    host.emit(AgentEvent.Status("Verlauf wird zusammengefasst…"))
+                    val compactModel = settings.smallModel?.takeIf { it.isNotBlank() } ?: model
+                    if (ContextManager.compact(conversation, client, compactModel, maxInput)) {
+                        readCache.clear()
+                        previousBreakpoint = null
+                        host.append(ChatMessage(Role.NOTICE, content = "Älterer Verlauf wurde zusammengefasst, um im Kontextlimit zu bleiben.", runId = runId))
+                    }
+                    host.emit(AgentEvent.Status(null))
+                }
+
+                val built = builder.build(conversation, model, toolDefinitions, settings.maxOutputTokens, previousBreakpoint)
+                previousBreakpoint = built.lastMessageIndex
+                host.emit(AgentEvent.StreamStarted)
+                val streamed = StringBuilder()
+                val result = client.streamChat(built.body) { delta ->
+                    streamed.append(delta)
+                    host.emit(AgentEvent.StreamDelta(streamed.toString()))
+                }
+                result.usage?.let { usage ->
+                    conversation.usage = conversation.usage + usage
+                    conversation.lastPromptTokens = usage.promptTokens + usage.completionTokens
+                    host.emit(AgentEvent.UsageUpdated(usage, conversation.lastPromptTokens, maxInput))
+                }
+                val assistant = ChatMessage(Role.ASSISTANT, content = result.content, toolCalls = result.toolCalls, runId = runId, mode = mode)
+                pendingCalls = result.toolCalls
+                host.append(assistant)
+
+                if (result.toolCalls.isEmpty()) {
+                    if (result.finishReason == "length") {
+                        host.append(ChatMessage(Role.NOTICE, content = "Antwort wurde wegen des Ausgabelimits abgeschnitten. Mit „Weiter“ fortsetzen.", runId = runId))
+                    }
+                    break
+                }
+
+                val results = executeToolCalls(result.toolCalls, toolsByName, runId, changes, sandbox)
+                for ((call, toolResult) in results) {
+                    host.append(ChatMessage(
+                        Role.TOOL, content = toolResult.text, toolCallId = call.id, toolName = call.name,
+                        isError = toolResult.isError, runId = runId,
+                    ))
+                }
+                pendingCalls = emptyList()
+                host.persist()
+            }
+        } catch (e: CancellationException) {
+            answerPending(pendingCalls, runId, "Abgebrochen durch Nutzer.")
+            host.append(ChatMessage(Role.NOTICE, content = "Abgebrochen.", runId = runId))
+            throw e
+        } catch (e: LlmException) {
+            answerPending(pendingCalls, runId, "Nicht ausgeführt.")
+            host.append(ChatMessage(Role.NOTICE, content = e.message, runId = runId, isError = true))
+        } catch (e: Exception) {
+            LOG.warn("Agentenlauf fehlgeschlagen", e)
+            answerPending(pendingCalls, runId, "Nicht ausgeführt.")
+            host.append(ChatMessage(Role.NOTICE, content = "Interner Fehler: ${e.message ?: e.javaClass.simpleName}", runId = runId, isError = true))
+        } finally {
+            withContext(kotlinx.coroutines.NonCancellable) {
+                changes.finishRun()
+                host.persist()
+            }
+        }
+    }
+
+    private fun answerPending(calls: List<ToolCall>, runId: Int, text: String) {
+        if (calls.isEmpty()) return
+        val answered = conversation.messages.filter { it.role == Role.TOOL }.mapNotNull { it.toolCallId }.toSet()
+        for (call in calls) {
+            if (call.id !in answered) host.append(ChatMessage(Role.TOOL, content = text, toolCallId = call.id, toolName = call.name, isError = true, runId = runId))
+        }
+    }
+
+    /** Aufeinanderfolgende lesende Calls laufen parallel, schreibende strikt sequenziell. */
+    private suspend fun executeToolCalls(
+        calls: List<ToolCall>,
+        tools: Map<String, AgentTool>,
+        runId: Int,
+        changes: ChangeTracker,
+        sandbox: ProjectSandbox,
+    ): List<Pair<ToolCall, ToolResult>> {
+        val baseNumber = conversation.messages.count { it.role == Role.TOOL }
+        val numbered = calls.mapIndexed { i, c -> Triple(c, baseNumber + i + 1, tools[c.name]) }
+        val results = arrayOfNulls<ToolResult>(calls.size)
+        var i = 0
+        while (i < numbered.size) {
+            val (_, _, tool) = numbered[i]
+            if (tool != null && tool.access == ToolAccess.READ) {
+                var j = i
+                while (j < numbered.size && numbered[j].third?.access == ToolAccess.READ) j++
+                val batch = (i until j).toList()
+                coroutineScope {
+                    batch.map { idx ->
+                        async { results[idx] = executeOne(numbered[idx].first, numbered[idx].second, numbered[idx].third, runId, changes, sandbox) }
+                    }.awaitAll()
+                }
+                i = j
+            } else {
+                results[i] = executeOne(numbered[i].first, numbered[i].second, tool, runId, changes, sandbox)
+                i++
+            }
+        }
+        return calls.indices.map { calls[it] to results[it]!! }
+    }
+
+    private suspend fun executeOne(
+        call: ToolCall,
+        number: Int,
+        tool: AgentTool?,
+        runId: Int,
+        changes: ChangeTracker,
+        sandbox: ProjectSandbox,
+    ): ToolResult {
+        val args: JsonObject = try {
+            StreamAccumulator.json.parseToJsonElement(call.arguments.ifBlank { "{}" }).jsonObject
+        } catch (e: Exception) {
+            return finish(call, number, ToolResult.error("Ungültige JSON-Argumente für ${call.name}: ${e.message?.take(200)}"))
+        }
+        if (tool == null) return finish(call, number, ToolResult.error("Unbekanntes Tool '${call.name}'."))
+        host.emit(AgentEvent.ToolStarted(call, tool.describeCall(args)))
+        if (tool.access !in mode.allowed) {
+            return finish(call, number, ToolResult.error(
+                "Tool '${tool.name}' ist im Modus ${mode.label} nicht erlaubt (nur lesend). " +
+                    "Beschreibe die Änderung stattdessen oder schlage dem Nutzer den Code-Modus vor.",
+            ))
+        }
+        val ctx = ToolContext(
+            project = project, sandbox = sandbox, changes = changes, runId = runId, conversationId = conversation.id,
+            settings = settings, readCache = readCache, callNumber = number, confirm = ::confirm,
+        )
+        val result = try {
+            tool.execute(ctx, args)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ProcessCanceledException) {
+            throw CancellationException("abgebrochen").also { it.initCause(e) }
+        } catch (e: AccessDeniedException) {
+            ToolResult.error(e.message ?: "Zugriff verweigert.")
+        } catch (e: ToolInputException) {
+            ToolResult.error(e.message ?: "Ungültige Eingabe.")
+        } catch (e: Exception) {
+            LOG.warn("Tool ${tool.name} fehlgeschlagen", e)
+            ToolResult.error("Fehler in ${tool.name}: ${e.message ?: e.javaClass.simpleName}")
+        }
+        return finish(call, number, result)
+    }
+
+    private fun finish(call: ToolCall, number: Int, result: ToolResult): ToolResult {
+        val text = "[#$number] " + ToolSupport.truncate(result.text, settings.maxToolResultChars + 2000)
+        val final = result.copy(text = text)
+        host.emit(AgentEvent.ToolFinished(call, final))
+        return final
+    }
+
+    private suspend fun confirm(message: String): Boolean = withContext(Dispatchers.EDT) {
+        Messages.showYesNoDialog(project, message, "OO-Assistant", "Erlauben", "Ablehnen", Messages.getQuestionIcon()) == Messages.YES
+    }
+
+    companion object {
+        private val LOG = logger<AgentRunner>()
+    }
+}

@@ -1,0 +1,136 @@
+package oo.assistant.chat
+
+import com.intellij.openapi.application.readAction
+import com.intellij.openapi.application.smartReadAction
+import com.intellij.openapi.project.Project
+import oo.assistant.agent.Prompts
+import oo.assistant.sandbox.AccessDeniedException
+import oo.assistant.sandbox.ProjectSandbox
+import oo.assistant.sandbox.ToolInputException
+import oo.assistant.settings.AssistantSettings
+import oo.assistant.tools.ToolSupport
+import kotlin.math.min
+
+/** Editor-Zustand beim Senden (vom EDT gesammelt). */
+data class EditorContext(
+    val file: String?,
+    val caretLine: Int?,
+    val selectionStart: Int? = null,
+    val selectionEnd: Int? = null,
+)
+
+/**
+ * Baut die User-Nachricht inkl. <context>-Block. Der Inhalt wird beim Senden eingefroren und
+ * später nie verändert (Cache-Präfix). Spätere Dateiänderungen werden als Hinweis in der
+ * nächsten Nachricht vermerkt.
+ */
+object ContextComposer {
+
+    data class Composed(val content: String, val attachments: List<AttachmentRef>, val warnings: List<String>)
+
+    suspend fun compose(
+        project: Project,
+        mode: ChatMode,
+        userText: String,
+        attachments: List<AttachmentRef>,
+        editor: EditorContext?,
+        previousAttachments: List<AttachmentRef>,
+    ): Composed {
+        val sandbox = ProjectSandbox.get(project)
+        val settings = AssistantSettings.get()
+        val warnings = mutableListOf<String>()
+        val frozen = mutableListOf<AttachmentRef>()
+        val sb = StringBuilder("<context>\nmode: ").append(Prompts.modeInstruction(mode)).append('\n')
+
+        if (editor?.file != null) {
+            try {
+                val file = sandbox.findForRead(editor.file)
+                val rel = sandbox.relativePath(file)
+                sb.append("active_editor: ").append(rel)
+                editor.caretLine?.let { sb.append(" (caret line ").append(it).append(')') }
+                sb.append('\n')
+                if (editor.selectionStart != null && editor.selectionEnd != null) {
+                    val text = readAction {
+                        val doc = ToolSupport.document(file)
+                        val to = min(editor.selectionEnd, editor.selectionStart + settings.maxReadWindowLines - 1)
+                        ToolSupport.numbered(doc, editor.selectionStart, to)
+                    }
+                    sb.append("selection ($rel lines ${editor.selectionStart}-${editor.selectionEnd}):\n").append(text)
+                }
+            } catch (_: AccessDeniedException) {
+                // Gesperrte Datei im Editor: nicht erwähnen
+            } catch (_: ToolInputException) {
+            }
+        }
+
+        if (attachments.isNotEmpty()) {
+            sb.append("attachments:\n")
+            for (ref in attachments) {
+                try {
+                    val file = sandbox.findForRead(ref.path)
+                    val rel = sandbox.relativePath(file)
+                    if (file.isDirectory) {
+                        val listing = readAction {
+                            file.children.filter { sandbox.isReadAllowed(it) }.sortedBy { it.name.lowercase() }.take(200)
+                                .joinToString("\n") { "  " + it.name + if (it.isDirectory) "/" else "" }
+                        }
+                        sb.append("--- folder $rel/ (contents via tools) ---\n").append(listing).append('\n')
+                        frozen += ref.copy(path = rel, isDirectory = true)
+                        continue
+                    }
+                    val rendered = smartReadAction(project) {
+                        val doc = ToolSupport.document(file)
+                        val total = ToolSupport.lineCount(doc)
+                        val hash = doc.text.hashCode()
+                        val body = when {
+                            ref.startLine != null -> {
+                                val from = ref.startLine.coerceIn(1, total.coerceAtLeast(1))
+                                val to = min((ref.endLine ?: from).coerceAtLeast(from), from + settings.maxReadWindowLines * 2 - 1).coerceAtMost(total)
+                                "--- $rel lines $from-$to (of $total) ---\n" + ToolSupport.numbered(doc, from, to)
+                            }
+                            total <= settings.largeFileLineThreshold ->
+                                "--- $rel ($total lines) ---\n" + ToolSupport.numbered(doc, 1, total)
+                            else -> {
+                                val outline = ToolSupport.outline(project, file, doc)
+                                "--- $rel ($total lines, large file: outline only – read parts with read_symbol/read_file) ---\n" +
+                                    (if (outline.isNotEmpty()) ToolSupport.renderOutline(outline) else ToolSupport.numbered(doc, 1, settings.readWindowLines))
+                            }
+                        }
+                        body to hash
+                    }
+                    sb.append(rendered.first)
+                    if (!rendered.first.endsWith("\n")) sb.append('\n')
+                    frozen += ref.copy(path = rel, contentHash = rendered.second)
+                } catch (e: AccessDeniedException) {
+                    warnings += "${ref.path}: ${e.message}"
+                } catch (e: ToolInputException) {
+                    warnings += "${ref.path}: ${e.message}"
+                }
+            }
+        }
+
+        // Hinweise auf seit dem Anhängen geänderte Dateien
+        val attachedNow = frozen.map { it.path }.toSet()
+        val latestPrevious = previousAttachments.filter { !it.isDirectory && it.contentHash != null }.associateBy { it.path }
+        val changed = mutableListOf<String>()
+        for ((path, ref) in latestPrevious) {
+            if (path in attachedNow) continue
+            val currentHash = try {
+                val file = sandbox.findForRead(path)
+                readAction { ToolSupport.text(file).hashCode() }
+            } catch (_: Exception) {
+                null
+            }
+            if (currentHash != null && currentHash != ref.contentHash) {
+                changed += path
+                frozen += ref.copy(contentHash = currentHash, hidden = true)
+            }
+        }
+        if (changed.isNotEmpty()) {
+            sb.append("notes: These previously attached files changed since they were attached (re-read if relevant): ")
+                .append(changed.sorted().joinToString(", ")).append('\n')
+        }
+        sb.append("</context>\n\n").append(userText.trim())
+        return Composed(sb.toString(), frozen, warnings)
+    }
+}

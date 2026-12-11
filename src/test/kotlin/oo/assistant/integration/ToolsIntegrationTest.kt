@@ -1,0 +1,185 @@
+package oo.assistant.integration
+
+import com.intellij.openapi.application.WriteAction
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VfsUtil
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.testFramework.HeavyPlatformTestCase
+import com.intellij.testFramework.PsiTestUtil
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import oo.assistant.changes.ChangeTracker
+import oo.assistant.sandbox.AccessDeniedException
+import oo.assistant.sandbox.ProjectSandbox
+import oo.assistant.settings.AssistantSettings
+import oo.assistant.tools.ReadCache
+import oo.assistant.tools.ToolContext
+import oo.assistant.tools.read.FindFilesTool
+import oo.assistant.tools.read.ReadFileTool
+import oo.assistant.tools.read.ReadSymbolTool
+import oo.assistant.tools.read.SearchInFileTool
+import oo.assistant.tools.write.EditFileTool
+import oo.assistant.tools.write.ReplaceSymbolTool
+import oo.assistant.tools.write.WriteFileTool
+import java.nio.file.Path
+
+/** Tools gegen ein echtes Projekt auf der Platte (Sandbox braucht reale Pfade). */
+class ToolsIntegrationTest : HeavyPlatformTestCase() {
+
+    private lateinit var root: VirtualFile
+    private var callNumber = 0
+
+    /** Tools wechseln selbst auf den EDT – Test darf ihn nicht blockieren. */
+    override fun runInDispatchThread(): Boolean = false
+
+    override fun setUp() {
+        super.setUp()
+        val base = Path.of(project.basePath!!)
+        java.nio.file.Files.createDirectories(base)
+        root = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(base)!!
+        WriteAction.runAndWait<Exception> { PsiTestUtil.addContentRoot(module, root) }
+        write("src/Invoice.php", bigPhpClass())
+        write(".env", "SECRET=1")
+        write("src/small.txt", "eins\nzwei\ndrei\n")
+    }
+
+    private fun write(rel: String, content: String): VirtualFile = WriteAction.computeAndWait<VirtualFile, Exception> {
+        val file = VfsUtil.createDirectoryIfMissing(root, rel.substringBeforeLast('/', "")) ?: root
+        val vf = (if (rel.contains('/')) file else root).createChildData(this, rel.substringAfterLast('/'))
+        VfsUtil.saveText(vf, content)
+        vf
+    }
+
+    private fun ctx() = ToolContext(
+        project, ProjectSandbox.get(project), ChangeTracker.get(project), runId = 1, conversationId = "test",
+        settings = AssistantSettings.get(), readCache = ReadCache(), callNumber = ++callNumber, confirm = { true },
+    )
+
+    private fun args(vararg pairs: Pair<String, Any>): JsonObject = buildJsonObject {
+        pairs.forEach { (k, v) ->
+            when (v) {
+                is String -> put(k, v)
+                is Int -> put(k, v)
+                is Boolean -> put(k, v)
+                is JsonObject -> put(k, v)
+                is kotlinx.serialization.json.JsonArray -> put(k, v)
+            }
+        }
+    }
+
+    fun testLargeFileReturnsOutlineInsteadOfContent() = runBlocking {
+        val result = ReadFileTool().execute(ctx(), args("path" to "src/Invoice.php"))
+        assertFalse(result.text, result.isError)
+        assertTrue(result.text, result.text.contains("große Datei"))
+        assertTrue(result.text, result.text.contains("method42"))
+        assertFalse(result.text, result.text.contains("return 42;"))
+    }
+
+    fun testReadWindowAndDedup() = runBlocking {
+        val first = ReadFileTool().execute(ctx(), args("path" to "src/Invoice.php", "offset" to 10, "limit" to 5))
+        assertTrue(first.text, first.text.contains("Zeilen 10–14"))
+        val cache = ReadCache()
+        val c1 = ctx().let { ToolContext(it.project, it.sandbox, it.changes, 1, "t", it.settings, cache, 1, it.confirm) }
+        val c2 = ctx().let { ToolContext(it.project, it.sandbox, it.changes, 1, "t", it.settings, cache, 2, it.confirm) }
+        ReadFileTool().execute(c1, args("path" to "src/small.txt"))
+        val again = ReadFileTool().execute(c2, args("path" to "src/small.txt"))
+        assertTrue(again.text, again.text.contains("unverändert seit Tool-Aufruf #1"))
+    }
+
+    fun testReadSymbol() = runBlocking {
+        val result = ReadSymbolTool().execute(ctx(), args("path" to "src/Invoice.php", "symbol" to "Invoice::method42"))
+        assertFalse(result.text, result.isError)
+        assertTrue(result.text, result.text.contains("return 42;"))
+        assertFalse(result.text, result.text.contains("return 41;"))
+    }
+
+    fun testSearchInFile() = runBlocking {
+        val result = SearchInFileTool().execute(ctx(), args("path" to "src/Invoice.php", "query" to "return 77;", "context" to 0))
+        assertTrue(result.text, result.text.contains("1 Treffer"))
+    }
+
+    fun testDenyListBlocksReadAndSearch() = runBlocking {
+        try {
+            ReadFileTool().execute(ctx(), args("path" to ".env"))
+            fail("Zugriff auf .env muss verweigert werden")
+        } catch (_: AccessDeniedException) {
+        }
+        val files = FindFilesTool().execute(ctx(), args("pattern" to "*env*"))
+        assertFalse(files.text, files.text.contains(".env"))
+    }
+
+    fun testEditAndRejectRestoresOriginal() = runBlocking {
+        val tracker = ChangeTracker.get(project)
+        val edits = buildJsonArray {
+            add(buildJsonObject { put("old_text", "return 42;"); put("new_text", "return 4242;") })
+        }
+        val result = EditFileTool().execute(ctx(), args("path" to "src/Invoice.php", "edits" to edits))
+        assertFalse(result.text, result.isError)
+        assertTrue(result.text, result.text.contains("return 4242;"))
+        assertEquals(1, tracker.pendingChanges().size)
+
+        tracker.rejectAll()
+        val text = docText("src/Invoice.php")
+        assertTrue(text.contains("return 42;"))
+        assertFalse(text.contains("return 4242;"))
+        assertTrue(tracker.pendingChanges().isEmpty())
+    }
+
+    fun testReplaceSymbolAndWriteFileRules() = runBlocking {
+        val r = ReplaceSymbolTool().execute(ctx(), args(
+            "path" to "src/Invoice.php", "symbol" to "Invoice::method3",
+            "new_code" to "    public function method3(): int\n    {\n        return 333;\n    }",
+        ))
+        assertFalse(r.text, r.isError)
+        assertTrue(docText("src/Invoice.php").contains("return 333;"))
+
+        // Große Datei darf nicht komplett überschrieben werden
+        try {
+            WriteFileTool().execute(ctx(), args("path" to "src/Invoice.php", "content" to "<?php"))
+            fail("write_file auf große Datei muss abgelehnt werden")
+        } catch (e: oo.assistant.sandbox.ToolInputException) {
+            assertTrue(e.message!!.contains("gesperrt"))
+        }
+        // Neue Datei anlegen, inkl. Ordner
+        val created = WriteFileTool().execute(ctx(), args("path" to "src/New/Thing.php", "content" to "<?php\n"))
+        assertFalse(created.text, created.isError)
+        assertNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(Path.of(project.basePath!!, "src/New/Thing.php")))
+        ChangeTracker.get(project).rejectAll()
+        assertNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(Path.of(project.basePath!!, "src/New/Thing.php")))
+    }
+
+    fun testIndexBasedTools() = runBlocking {
+        write("src/Broken.php", "<?php\nclass Broken {\n  public function x() { return \$undefinedVar }\n}\n")
+        com.intellij.openapi.project.DumbService.getInstance(project).waitForSmartMode()
+
+        val text = oo.assistant.tools.read.SearchTextTool().execute(ctx(), args("query" to "return 77;", "file_mask" to "*.php"))
+        assertTrue(text.text, text.text.contains("src/Invoice.php:"))
+
+        val symbol = oo.assistant.tools.read.SearchSymbolTool().execute(ctx(), args("query" to "Invoice"))
+        assertTrue(symbol.text, symbol.text.contains("src/Invoice.php"))
+
+        val info = oo.assistant.php.PhpClassInfoTool().execute(ctx(), args("name" to "App\\Invoice"))
+        assertTrue(info.text, info.text.contains("method120"))
+
+        val problems = oo.assistant.tools.read.GetProblemsTool().execute(ctx(), args("path" to "src/Broken.php"))
+        assertFalse(problems.text, problems.isError)
+        assertTrue(problems.text, problems.text.contains("ERROR"))
+    }
+
+    private fun docText(rel: String): String = com.intellij.openapi.application.runReadActionBlocking {
+        FileDocumentManager.getInstance().getDocument(root.findFileByRelativePath(rel)!!)!!.text
+    }
+
+    private fun bigPhpClass(): String = buildString {
+        append("<?php\n\nnamespace App;\n\nclass Invoice\n{\n")
+        for (i in 1..120) {
+            append("    /**\n     * Methode $i\n     */\n")
+            append("    public function method$i(): int\n    {\n        return $i;\n    }\n\n")
+        }
+        append("}\n")
+    }
+}

@@ -1,0 +1,74 @@
+package oo.assistant.settings
+
+import com.intellij.openapi.components.BaseState
+import com.intellij.openapi.components.RoamingType
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.SimplePersistentStateComponent
+import com.intellij.openapi.components.State
+import com.intellij.openapi.components.Storage
+import com.intellij.openapi.components.service
+
+/** Wie Prompt-Caching-Hinweise an LiteLLM übergeben werden. */
+enum class CacheMode(val label: String) {
+    AUTO("Automatisch (nach Modellname)"),
+    ANTHROPIC("Anthropic cache_control"),
+    OPENAI("OpenAI prompt_cache_key"),
+    NONE("Aus"),
+}
+
+class AssistantSettingsState : BaseState() {
+    var chatModel by string("")
+    var smallModel by string("")
+    var maxIterations by property(40)
+    var requestTimeoutSeconds by property(300)
+    var maxOutputTokens by property(8192)
+    var defaultContextTokens by property(128_000)
+    var maxToolResultChars by property(24_000)
+    var largeFileLineThreshold by property(300)
+    var readWindowLines by property(300)
+    var maxReadWindowLines by property(500)
+    var compactionThresholdPercent by property(80)
+    var cacheMode by enum(CacheMode.AUTO)
+    var anthropicLongCacheTtl by property(true)
+    var denyPatterns by string(DEFAULT_DENY_PATTERNS.joinToString("\n"))
+    var writeDenyPatterns by string(DEFAULT_WRITE_DENY_PATTERNS.joinToString("\n"))
+    var confirmDestructiveTools by property(true)
+    var commitLanguage by string("Deutsch")
+    var commitConvention by string("Conventional Commits (type(scope): subject), Betreffzeile max. 72 Zeichen, danach optional Stichpunkte")
+    var historyRetentionDays by property(90)
+    var debugLogging by property(false)
+
+    companion object {
+        val DEFAULT_DENY_PATTERNS = listOf(
+            ".env", ".env.*", "!.env.example", "!.env.dist",
+            "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx",
+            "id_rsa*", "id_ed25519*", ".git-credentials", ".npmrc",
+            "auth.json", "secrets/", ".idea/workspace.xml",
+        )
+        val DEFAULT_WRITE_DENY_PATTERNS = listOf(
+            ".git/", ".idea/", "vendor/", "node_modules/",
+        )
+    }
+}
+
+@Service(Service.Level.APP)
+@State(name = "OOAssistantSettings", storages = [Storage("oo-assistant.xml", roamingType = RoamingType.DISABLED)])
+class AssistantSettings : SimplePersistentStateComponent<AssistantSettingsState>(AssistantSettingsState()) {
+    companion object {
+        fun get(): AssistantSettingsState = service<AssistantSettings>().state
+    }
+}
+
+/**
+ * Firmenweit vorgegebene Regeln, die Nutzer nicht entfernen können.
+ * Vor einem Release zentral pflegen.
+ */
+object ManagedPolicy {
+    val DENY_PATTERNS: List<String> = listOf(
+        ".env", "*.pem", "*.key", "*.kdbx", ".git-credentials",
+    )
+    val WRITE_DENY_PATTERNS: List<String> = listOf(".git/")
+}
+
+fun String.toPatternList(): List<String> =
+    lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.toList()

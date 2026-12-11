@@ -1,0 +1,107 @@
+package oo.assistant.tools.write
+
+import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.smartReadAction
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.psi.PsiElement
+import com.intellij.psi.search.GlobalSearchScope
+import com.intellij.psi.search.searches.ReferencesSearch
+import com.intellij.refactoring.rename.RenameProcessor
+import com.intellij.usageView.UsageInfo
+import com.intellij.util.containers.MultiMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import oo.assistant.sandbox.AccessDeniedException
+import oo.assistant.sandbox.ToolInputException
+import oo.assistant.tools.AgentTool
+import oo.assistant.tools.ToolAccess
+import oo.assistant.tools.ToolContext
+import oo.assistant.tools.ToolResult
+import oo.assistant.tools.ToolSupport
+import oo.assistant.tools.optInt
+import oo.assistant.tools.optString
+import oo.assistant.tools.read.PsiLocator
+import oo.assistant.tools.reqString
+import oo.assistant.tools.schema
+
+/** Umbenennen über die echte Rename-Refaktorierung der IDE (alle Referenzen werden angepasst). */
+class RenameSymbolTool : AgentTool {
+    override val name = "rename_symbol"
+    override val access = ToolAccess.WRITE
+    override val description = """
+        Renames a symbol (class, method, function, variable, property) and updates all references project-wide using
+        the IDE's rename refactoring. Identify the symbol by file + line + identifier.
+    """.trimIndent()
+    override val inputSchema = schema {
+        string("path", "File containing the symbol occurrence (relative to project root).")
+        integer("line", "1-based line where the symbol occurs.", required = true)
+        string("symbol", "Current identifier as written on that line.")
+        string("new_name", "New name.")
+    }
+    override fun describeCall(args: JsonObject) = "${args.optString("symbol")} → ${args.optString("new_name")}"
+
+    override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult {
+        val file = ctx.sandbox.findForRead(args.reqString("path"))
+        val line = args.optInt("line") ?: throw ToolInputException("Parameter 'line' fehlt.")
+        val symbol = args.reqString("symbol")
+        val newName = args.reqString("new_name").trim()
+        if (newName.isEmpty()) throw ToolInputException("new_name ist leer.")
+
+        val (target, files) = smartReadAction(ctx.project) {
+            val doc = ToolSupport.document(file)
+            val psi = ToolSupport.psiFile(ctx.project, file) ?: throw ToolInputException("Keine PSI.")
+            val t = PsiLocator.targets(psi, PsiLocator.offset(doc, line, symbol)).firstOrNull()
+                ?: throw ToolInputException("Symbol '$symbol' in Zeile $line nicht auflösbar.")
+            val declFile = t.containingFile?.virtualFile ?: throw ToolInputException("Deklaration ohne Datei.")
+            val set = LinkedHashSet<VirtualFile>()
+            set += declFile
+            ReferencesSearch.search(t, GlobalSearchScope.projectScope(ctx.project)).forEach(com.intellij.util.Processor { ref ->
+                ref.element.containingFile?.virtualFile?.let { set += it }
+                true
+            })
+            t to set.toList()
+        }
+        // Alle betroffenen Dateien müssen im Projekt liegen und beschreibbar sein.
+        val snapshots = mutableListOf<Pair<String, String>>()
+        for (vf in files) {
+            val rel = ctx.sandbox.relativePath(vf)
+            try {
+                ctx.sandbox.resolveForWrite(rel)
+            } catch (e: AccessDeniedException) {
+                return ToolResult.error("Umbenennen abgebrochen: betroffene Datei '$rel' ist nicht beschreibbar (${e.message}).")
+            }
+            snapshots += rel to FileWrites.readText(vf)
+        }
+        snapshots.forEach { (rel, content) -> ctx.changes.beforeChange(rel, content, ctx.runId, ctx.conversationId) }
+
+        val conflicts = mutableListOf<String>()
+        withContext(Dispatchers.EDT) {
+            val processor = object : RenameProcessor(ctx.project, target, newName, false, false) {
+                override fun showConflicts(conflicts: MultiMap<PsiElement, String>, usages: Array<out UsageInfo>?): Boolean {
+                    if (!conflicts.isEmpty) {
+                        conflicts.values().forEach { conflictsOut(it) }
+                        return false
+                    }
+                    return true
+                }
+
+                private fun conflictsOut(message: String) {
+                    conflicts += message.replace(Regex("<[^>]+>"), "")
+                }
+            }
+            processor.setPreviewUsages(false)
+            processor.run()
+            FileDocumentManager.getInstance().saveAllDocuments()
+        }
+        if (conflicts.isNotEmpty()) {
+            return ToolResult.error("Umbenennen wegen Konflikten abgebrochen:\n" + conflicts.take(10).joinToString("\n") { "- $it" })
+        }
+        return ToolResult(
+            "OK: '$symbol' → '$newName' umbenannt (${files.size} Datei(en) betroffen): " +
+                files.take(20).joinToString { ctx.sandbox.relativePath(it) },
+            summary = "${files.size} Datei(en)",
+        )
+    }
+}

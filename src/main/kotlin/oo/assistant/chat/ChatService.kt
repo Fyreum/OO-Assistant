@@ -1,0 +1,239 @@
+package oo.assistant.chat
+
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import oo.assistant.agent.AgentEvent
+import oo.assistant.agent.AgentRunner
+import oo.assistant.agent.ProjectContextBuilder
+import oo.assistant.agent.Prompts
+import oo.assistant.agent.RulesLoader
+import oo.assistant.agent.RunHost
+import oo.assistant.llm.LiteLlmClient
+import oo.assistant.settings.AssistantSettings
+import oo.assistant.tools.ReadCache
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Verwaltet Chats eines Projekts, startet Agentenläufe und verteilt Ereignisse an die UI.
+ */
+@Service(Service.Level.PROJECT)
+class ChatService(private val project: Project, private val scope: CoroutineScope) : RunHost {
+
+    private val store = HistoryStore(project)
+    private val listeners = CopyOnWriteArrayList<(AgentEvent) -> Unit>()
+    private val readCaches = ConcurrentHashMap<String, ReadCache>()
+
+    @Volatile
+    var current: Conversation = Conversation(model = AssistantSettings.get().chatModel.orEmpty())
+        private set
+
+    @Volatile
+    private var job: Job? = null
+
+    val isRunning: Boolean get() = job?.isActive == true
+
+    init {
+        scope.launch(Dispatchers.IO) { store.cleanup(AssistantSettings.get().historyRetentionDays) }
+    }
+
+    // ------------------------------------------------------------ Chats verwalten
+
+    fun history(): List<ConversationSummary> = store.list()
+
+    fun newChat() {
+        if (isRunning) return
+        current = Conversation(model = current.model.ifBlank { AssistantSettings.get().chatModel.orEmpty() }, mode = current.mode)
+        emit(AgentEvent.ConversationChanged(current.id))
+    }
+
+    fun open(id: String) {
+        if (isRunning) return
+        val loaded = store.load(id) ?: return
+        current = loaded
+        emit(AgentEvent.ConversationChanged(current.id))
+    }
+
+    fun delete(id: String) {
+        store.delete(id)
+        readCaches.remove(id)
+        if (current.id == id) newChat()
+    }
+
+    fun rename(id: String, title: String) {
+        val conv = if (current.id == id) current else store.load(id) ?: return
+        conv.title = title
+        conv.titleGenerated = true
+        synchronized(conv) { store.save(conv) }
+        if (conv === current) emit(AgentEvent.ConversationChanged(conv.id))
+    }
+
+    fun setModel(model: String) {
+        current.model = model
+    }
+
+    fun setMode(mode: ChatMode) {
+        current.mode = mode
+    }
+
+    // ------------------------------------------------------------ Anhänge im Eingabefeld
+
+    private val pending = CopyOnWriteArrayList<AttachmentRef>()
+
+    val pendingAttachments: List<AttachmentRef> get() = pending.toList()
+
+    fun addAttachment(ref: AttachmentRef) {
+        pending.removeIf { it.path == ref.path && it.startLine == ref.startLine && it.endLine == ref.endLine }
+        pending += ref
+        emit(AgentEvent.AttachmentsChanged)
+    }
+
+    fun removeAttachment(ref: AttachmentRef) {
+        pending.remove(ref)
+        emit(AgentEvent.AttachmentsChanged)
+    }
+
+    fun clearAttachments() {
+        pending.clear()
+        emit(AgentEvent.AttachmentsChanged)
+    }
+
+    // ------------------------------------------------------------ Senden
+
+    fun send(text: String, attachments: List<AttachmentRef>, editor: EditorContext?) {
+        if (isRunning || (text.isBlank() && attachments.isEmpty())) return
+        val conv = current
+        val mode = conv.mode
+        val model = conv.model.ifBlank { AssistantSettings.get().chatModel.orEmpty() }
+        if (model.isBlank()) {
+            append(ChatMessage(Role.NOTICE, content = "Kein Modell gewählt. Bitte ein Modell auswählen oder in den Einstellungen festlegen.", isError = true))
+            return
+        }
+        conv.model = model
+        job = scope.launch {
+            emit(AgentEvent.RunStateChanged(true))
+            try {
+                if (conv.frozenContext == null) freezeContext(conv)
+                val previous = synchronized(conv) { conv.messages.flatMap { it.attachments } }
+                val composed = ContextComposer.compose(project, mode, text, attachments, editor, previous)
+                composed.warnings.forEach { append(ChatMessage(Role.NOTICE, content = it, isError = true)) }
+                append(ChatMessage(Role.USER, content = composed.content, display = text, attachments = composed.attachments, mode = mode))
+                persist()
+                AgentRunner(project, conv, mode, model, readCaches.getOrPut(conv.id) { ReadCache() }, this@ChatService).run()
+                if (!conv.titleGenerated) generateTitle(conv)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LOG.warn("Senden fehlgeschlagen", e)
+                append(ChatMessage(Role.NOTICE, content = "Fehler: ${e.message}", isError = true))
+            } finally {
+                persist()
+                emit(AgentEvent.RunStateChanged(false))
+            }
+        }
+    }
+
+    fun stop() {
+        job?.cancel()
+    }
+
+    /** Prüft, ob sich die Regeln seit dem Chat-Start geändert haben. */
+    suspend fun rulesChanged(): Boolean {
+        val conv = current
+        val hash = conv.frozenRulesHash ?: return false
+        return RulesLoader.load(project).hash != hash
+    }
+
+    /** Übernimmt geänderte Regeln (bewusster Cache-Neuaufbau). */
+    fun reloadRules() {
+        scope.launch {
+            freezeContext(current)
+            persist()
+            append(ChatMessage(Role.NOTICE, content = "Projektregeln neu geladen."))
+        }
+    }
+
+    private suspend fun freezeContext(conv: Conversation) {
+        val rules = RulesLoader.load(project)
+        val context = ProjectContextBuilder.build(project)
+        conv.frozenContext = buildString {
+            append("# Project context\n").append(context)
+            if (rules.text.isNotBlank()) append("\n\n# Project rules (follow them)\n").append(rules.text)
+        }
+        conv.frozenRulesHash = rules.hash
+    }
+
+    private suspend fun generateTitle(conv: Conversation) {
+        val firstUser = conv.messages.firstOrNull { it.role == Role.USER }?.display ?: return
+        val answer = conv.messages.lastOrNull { it.role == Role.ASSISTANT && !it.content.isNullOrBlank() }?.content.orEmpty()
+        val model = AssistantSettings.get().smallModel?.takeIf { it.isNotBlank() } ?: conv.model
+        try {
+            val client = withContext(Dispatchers.IO) { LiteLlmClient.fromSettings() }
+            val body = buildJsonObject {
+                put("model", model)
+                put("messages", JsonArray(listOf(
+                    buildJsonObject { put("role", "system"); put("content", Prompts.TITLE) },
+                    buildJsonObject { put("role", "user"); put("content", "Frage: ${firstUser.take(1500)}\n\nAntwort: ${answer.take(1500)}") },
+                )))
+                put("max_tokens", 30)
+            }
+            val title = client.streamChat(body).content.trim().trim('"', '\'', '.', '#', ' ').lineSequence().firstOrNull().orEmpty()
+            if (title.isNotBlank()) {
+                conv.title = title.take(80)
+                conv.titleGenerated = true
+                persist()
+                emit(AgentEvent.ConversationChanged(conv.id))
+            }
+        } catch (e: Exception) {
+            LOG.info("Titel konnte nicht erzeugt werden: ${e.message}")
+            conv.title = firstUser.lineSequence().first().take(60)
+        }
+    }
+
+    // ------------------------------------------------------------ RunHost
+
+    override fun append(message: ChatMessage) {
+        val conv = current
+        val index = synchronized(conv) {
+            conv.messages += message
+            conv.updatedAt = System.currentTimeMillis()
+            conv.messages.lastIndex
+        }
+        emit(AgentEvent.MessageAdded(message, index))
+    }
+
+    override fun emit(event: AgentEvent) {
+        val app = ApplicationManager.getApplication()
+        if (app.isDispatchThread) listeners.forEach { it(event) }
+        else app.invokeLater({ listeners.forEach { it(event) } }, project.disposed)
+    }
+
+    override fun persist() {
+        val conv = current
+        if (conv.messages.none { it.role == Role.USER }) return
+        scope.launch(Dispatchers.IO) { synchronized(conv) { store.save(conv) } }
+    }
+
+    fun addListener(parent: Disposable, listener: (AgentEvent) -> Unit) {
+        listeners += listener
+        Disposer.register(parent) { listeners -= listener }
+    }
+
+    companion object {
+        private val LOG = logger<ChatService>()
+        fun get(project: Project): ChatService = project.service()
+    }
+}

@@ -1,0 +1,10 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="oo.assistant">
+        <toolProvider implementation="oo.assistant.vcs.VcsToolsProvider"/>
+    </extensions>
+    <actions>
+        <action id="OOAssistant.GenerateCommitMessage" class="oo.assistant.vcs.GenerateCommitMessageAction">
+            <add-to-group group-id="Vcs.MessageActionGroup" anchor="first"/>
+        </action>
+    </actions>
+</idea-plugin>

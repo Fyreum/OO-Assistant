@@ -1,0 +1,58 @@
+package oo.assistant.llm
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StreamAccumulatorTest {
+
+    @Test
+    fun `accumulates text deltas and usage`() {
+        val acc = StreamAccumulator()
+        val deltas = listOf(
+            """data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Hal"}}]}""",
+            """data: {"choices":[{"index":0,"delta":{"content":"lo"}}]}""",
+            "",
+            """data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}""",
+            """data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":1000}}}""",
+            "data: [DONE]",
+        ).mapNotNull { acc.acceptLine(it) }
+        assertEquals(listOf("Hal", "lo"), deltas)
+        val r = acc.result()
+        assertEquals("Hallo", r.content)
+        assertEquals("stop", r.finishReason)
+        assertEquals(1200, r.usage!!.promptTokens)
+        assertEquals(1000, r.usage.cachedTokens)
+        assertTrue(acc.done)
+    }
+
+    @Test
+    fun `assembles fragmented parallel tool calls`() {
+        val acc = StreamAccumulator()
+        listOf(
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read_file","arguments":""}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"search_text","arguments":"{\"query\":\"x\"}"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/A.php\"}"}}]}}]}""",
+            """data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""",
+        ).forEach { acc.acceptLine(it) }
+        val calls = acc.result().toolCalls
+        assertEquals(2, calls.size)
+        assertEquals(ToolCall("call_a", "read_file", "{\"path\":\"src/A.php\"}"), calls[0])
+        assertEquals(ToolCall("call_b", "search_text", "{\"query\":\"x\"}"), calls[1])
+    }
+
+    @Test
+    fun `parses anthropic style cache usage`() {
+        val acc = StreamAccumulator()
+        acc.acceptLine("""data: {"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":1,"cache_read_input_tokens":400,"cache_creation_input_tokens":50}}""")
+        val u = acc.result().usage!!
+        assertEquals(400, u.cachedTokens)
+        assertEquals(50, u.cacheCreationTokens)
+    }
+
+    @Test(expected = LlmException::class)
+    fun `error inside stream throws`() {
+        StreamAccumulator().acceptLine("""data: {"error":{"message":"Budget exceeded"}}""")
+    }
+}

@@ -1,0 +1,20 @@
+package oo.assistant.agent
+
+import oo.assistant.chat.ChatMessage
+import oo.assistant.llm.ToolCall
+import oo.assistant.llm.Usage
+import oo.assistant.tools.ToolResult
+
+/** Ereignisse für die UI. Werden im EDT ausgeliefert. */
+sealed interface AgentEvent {
+    data class ConversationChanged(val conversationId: String) : AgentEvent
+    data class MessageAdded(val message: ChatMessage, val index: Int) : AgentEvent
+    data object StreamStarted : AgentEvent
+    data class StreamDelta(val fullText: String) : AgentEvent
+    data class ToolStarted(val call: ToolCall, val description: String) : AgentEvent
+    data class ToolFinished(val call: ToolCall, val result: ToolResult) : AgentEvent
+    data class RunStateChanged(val running: Boolean) : AgentEvent
+    data class UsageUpdated(val last: Usage, val contextTokens: Int, val maxContextTokens: Int) : AgentEvent
+    data class Status(val text: String?) : AgentEvent
+    data object AttachmentsChanged : AgentEvent
+}

@@ -1,0 +1,56 @@
+<idea-plugin>
+    <id>oo.assistant</id>
+    <name>OO-Assistant</name>
+    <vendor>Intern</vendor>
+    <description><![CDATA[Internal AI coding assistant for JetBrains IDEs (PhpStorm) using an internal LiteLLM proxy.<br>
+        Firmeninterner KI-Assistent für JetBrains IDEs (primär PhpStorm).
+        <ul>
+          <li>Chat mit Streaming, Markdown und Code-Blöcken</li>
+          <li>Modi Ask / Plan / Code mit IDE-Tools (Index-Suche, PSI, Refactorings) – ohne Terminal</li>
+          <li>Review aller Agent-Änderungen als Diff (Datei- und Abschnittsweise)</li>
+          <li>Commit-Messages aus dem Diff, Projektregeln, Chat-Verlauf pro Projekt</li>
+          <li>LLM-Zugriff ausschließlich über den internen LiteLLM-Proxy</li>
+        </ul>
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.lang</depends>
+    <depends optional="true" config-file="oo-assistant-php.xml">com.jetbrains.php</depends>
+    <depends optional="true" config-file="oo-assistant-vcs.xml">com.intellij.modules.vcs</depends>
+
+    <extensionPoints>
+        <extensionPoint qualifiedName="oo.assistant.toolProvider" interface="oo.assistant.tools.AgentToolProvider" dynamic="true"/>
+    </extensionPoints>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <toolWindow id="OO-Assistant" anchor="right" secondary="false" icon="/icons/ooAssistant.svg"
+                    factoryClass="oo.assistant.ui.ChatToolWindowFactory"/>
+        <applicationConfigurable parentId="tools" id="oo.assistant.settings" displayName="OO-Assistant"
+                                 instance="oo.assistant.settings.AssistantConfigurable"/>
+        <projectConfigurable parentId="oo.assistant.settings" id="oo.assistant.project.settings" displayName="Projekt"
+                             instance="oo.assistant.settings.ProjectAssistantConfigurable"/>
+        <postStartupActivity implementation="oo.assistant.StartupActivity"/>
+        <notificationGroup id="OO-Assistant" displayType="BALLOON"/>
+    </extensions>
+
+    <actions>
+        <group id="OOAssistant.EditorGroup" text="OO-Assistant" popup="true" icon="/icons/ooAssistant.svg">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <action id="OOAssistant.AddToChat" class="oo.assistant.ui.AddToChatAction" text="Zum Chat hinzufügen"
+                    description="Datei oder Auswahl als Anhang in den OO-Assistant-Chat übernehmen">
+                <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt shift A"/>
+            </action>
+            <action id="OOAssistant.ExplainSelection" class="oo.assistant.ui.ExplainSelectionAction" text="Auswahl erklären"
+                    description="Markierten Code im Ask-Modus erklären lassen"/>
+        </group>
+        <action id="OOAssistant.AddToChat.ProjectView" class="oo.assistant.ui.AddToChatAction" text="Zum OO-Assistant-Chat hinzufügen"
+                icon="/icons/ooAssistant.svg">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+            <add-to-group group-id="EditorTabPopupMenu" anchor="last"/>
+        </action>
+        <action id="OOAssistant.OpenRules" class="oo.assistant.ui.OpenRulesFileAction" text="OO-Assistant: Projektregeln öffnen"
+                description="Regeldatei des Projekts öffnen oder anlegen">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>

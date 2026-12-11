@@ -1,0 +1,5 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="oo.assistant">
+        <toolProvider implementation="oo.assistant.php.PhpToolsProvider"/>
+    </extensions>
+</idea-plugin>

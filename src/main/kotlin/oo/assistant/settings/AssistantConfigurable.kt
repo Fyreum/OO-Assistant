@@ -1,0 +1,159 @@
+package oo.assistant.settings
+
+import com.intellij.openapi.options.BoundConfigurable
+import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.progress.runBlockingCancellable
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.DialogPanel
+import com.intellij.ui.components.JBPasswordField
+import com.intellij.ui.components.JBTextField
+import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.COLUMNS_LARGE
+import com.intellij.ui.dsl.builder.bindIntText
+import com.intellij.ui.dsl.builder.bindItem
+import com.intellij.ui.dsl.builder.bindSelected
+import com.intellij.ui.dsl.builder.bindText
+import com.intellij.ui.dsl.builder.columns
+import com.intellij.ui.dsl.builder.panel
+import com.intellij.ui.dsl.builder.rows
+import oo.assistant.llm.LiteLlmClient
+import javax.swing.DefaultComboBoxModel
+
+/** Einstellungen › Tools › OO-Assistant */
+class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
+    private val s get() = AssistantSettings.get()
+    private var url = ""
+    private var key = ""
+    private lateinit var urlField: JBTextField
+    private lateinit var keyField: JBPasswordField
+    private lateinit var testResult: javax.swing.JLabel
+    private val chatModels = DefaultComboBoxModel<String>()
+    private val smallModels = DefaultComboBoxModel<String>()
+
+    override fun createPanel(): DialogPanel {
+        val connection = CredentialsStore.loadFromEdt()
+        url = connection.baseUrl
+        key = connection.apiKey
+        listOf(chatModels, smallModels).forEach { m ->
+            if (m.size == 0) oo.assistant.llm.ModelCatalog.get().models.forEach { m.addElement(it) }
+        }
+        return panel {
+            group("LiteLLM-Verbindung") {
+                row("URL:") {
+                    urlField = textField().bindText(::url).columns(COLUMNS_LARGE)
+                        .comment("Basis-URL des internen LiteLLM-Proxys, z. B. https://litellm.intern.example").component
+                }
+                row("API-Key:") {
+                    keyField = passwordField().bindText(::key).columns(COLUMNS_LARGE)
+                        .comment("URL und Key werden im Passwortspeicher der IDE abgelegt, nicht in Konfigurationsdateien.").component
+                }
+                row {
+                    button("Verbindung testen") { testConnection() }
+                    testResult = label("").component
+                }
+                row { comment("Proxy und Zertifikate: Einstellungen › Appearance & Behavior › System Settings › HTTP Proxy bzw. Tools › Server Certificates.") }
+            }
+            group("Modelle") {
+                row("Chat-Modell:") {
+                    comboBox(chatModels).applyToComponent { isEditable = true }
+                        .bindItem({ s.chatModel.orEmpty() }, { s.chatModel = it.orEmpty() }).columns(COLUMNS_LARGE)
+                }
+                row("Kleines Modell:") {
+                    comboBox(smallModels).applyToComponent { isEditable = true }
+                        .bindItem({ s.smallModel.orEmpty() }, { s.smallModel = it.orEmpty() }).columns(COLUMNS_LARGE)
+                        .comment("Für Commit-Messages, Chat-Titel und Zusammenfassungen. Leer = Chat-Modell.")
+                }
+                row("Max. Ausgabe-Tokens:") { intTextField(256..200_000).bindIntText(s::maxOutputTokens) }
+                row("Kontextgröße (Fallback):") {
+                    intTextField(4_000..2_000_000).bindIntText(s::defaultContextTokens)
+                        .comment("Wird genutzt, wenn LiteLLM keine Modellinfos liefert.")
+                }
+                row("Prompt-Caching:") {
+                    comboBox(CacheMode.entries).bindItem({ s.cacheMode }, { s.cacheMode = it ?: CacheMode.AUTO })
+                }
+                row { checkBox("Anthropic: 1h-Cache für System-Prompt und Tools").bindSelected(s::anthropicLongCacheTtl) }
+            }
+            group("Agent") {
+                row("Max. Schritte pro Lauf:") { intTextField(1..500).bindIntText(s::maxIterations) }
+                row("Timeout pro Anfrage (s):") { intTextField(10..3600).bindIntText(s::requestTimeoutSeconds) }
+                row("Zusammenfassen ab (% Kontext):") { intTextField(30..95).bindIntText(s::compactionThresholdPercent) }
+                row("Große Datei ab (Zeilen):") { intTextField(50..10_000).bindIntText(s::largeFileLineThreshold) }
+                row("Lesefenster (Zeilen):") { intTextField(20..2_000).bindIntText(s::readWindowLines) }
+                row("Max. Zeichen pro Tool-Ergebnis:") { intTextField(2_000..200_000).bindIntText(s::maxToolResultChars) }
+                row { checkBox("Löschen/Verschieben von Dateien bestätigen").bindSelected(s::confirmDestructiveTools) }
+            }
+            group("Zugriffsschutz (global)") {
+                row {
+                    label("Gesperrte Pfade (lesen + schreiben), gitignore-Syntax, ! hebt auf:")
+                }
+                row {
+                    textArea().bindText({ s.denyPatterns.orEmpty() }, { s.denyPatterns = it }).rows(8).align(AlignX.FILL)
+                }
+                row { comment("Immer gesperrt (firmenweit): " + ManagedPolicy.DENY_PATTERNS.joinToString(", ")) }
+                row { label("Schreibgeschützte Pfade:") }
+                row {
+                    textArea().bindText({ s.writeDenyPatterns.orEmpty() }, { s.writeDenyPatterns = it }).rows(4).align(AlignX.FILL)
+                }
+            }
+            group("Commit-Messages") {
+                row("Sprache:") { textField().bindText({ s.commitLanguage.orEmpty() }, { s.commitLanguage = it }) }
+                row("Konvention:") {
+                    textField().bindText({ s.commitConvention.orEmpty() }, { s.commitConvention = it }).columns(COLUMNS_LARGE)
+                }
+            }
+            group("Verlauf") {
+                row("Chats aufbewahren (Tage, 0 = unbegrenzt):") { intTextField(0..3650).bindIntText(s::historyRetentionDays) }
+            }
+        }
+    }
+
+    override fun apply() {
+        super.apply()
+        CredentialsStore.save(LiteLlmConnection(url.trim(), key.trim()))
+    }
+
+    private fun testConnection() {
+        val connection = LiteLlmConnection(urlField.text.trim(), String(keyField.password).trim())
+        if (!connection.isComplete) {
+            testResult.text = "URL und API-Key eintragen."
+            return
+        }
+        val result = ProgressManager.getInstance().runProcessWithProgressSynchronously<Result<List<String>>, RuntimeException>({
+            runCatching { runBlockingCancellable { LiteLlmClient(connection).listModels() } }
+        }, "Verbindung zu LiteLLM testen…", true, null)
+        result.onSuccess { models ->
+            testResult.text = "✓ Verbunden – ${models.size} Modelle verfügbar"
+            for (m in listOf(chatModels, smallModels)) {
+                val selected = m.selectedItem
+                m.removeAllElements()
+                models.forEach { m.addElement(it) }
+                m.selectedItem = selected
+            }
+        }.onFailure { e ->
+            testResult.text = "✗ " + (e.message ?: e.javaClass.simpleName).take(200)
+        }
+    }
+}
+
+/** Einstellungen › Tools › OO-Assistant › Projekt */
+class ProjectAssistantConfigurable(private val project: Project) : BoundConfigurable("Projekt") {
+    override fun createPanel(): DialogPanel {
+        val s = ProjectAssistantSettings.get(project)
+        return panel {
+            group("Projektregeln") {
+                row("Regeldatei:") {
+                    textField().bindText({ s.rulesPath.orEmpty() }, { s.rulesPath = it }).columns(COLUMNS_LARGE)
+                        .comment("Relativ zum Projekt-Root. Wird beim Start jedes Chats eingelesen.")
+                }
+                row { checkBox("Zusätzlich AGENTS.md einlesen").bindSelected(s::readAgentsMd) }
+            }
+            group("Zugriffsschutz (Projekt, zusätzlich zu den globalen Regeln)") {
+                row { label("Gesperrte Pfade:") }
+                row { textArea().bindText({ s.denyPatterns.orEmpty() }, { s.denyPatterns = it }).rows(6).align(AlignX.FILL) }
+                row { label("Schreibgeschützte Pfade:") }
+                row { textArea().bindText({ s.writeDenyPatterns.orEmpty() }, { s.writeDenyPatterns = it }).rows(4).align(AlignX.FILL) }
+                row { comment("Diese Einstellungen liegen in .idea/oo-assistant.xml und können mit dem Team geteilt werden.") }
+            }
+        }
+    }
+}
