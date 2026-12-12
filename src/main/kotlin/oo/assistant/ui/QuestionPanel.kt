@@ -50,7 +50,8 @@ class QuestionPanel(
     var index = 0
         private set
 
-    private val headerLabel = JBLabel().apply { foreground = ChatTheme.muted }
+    /** Stichwort stammt vom Modell – nie als HTML interpretieren. */
+    private val headerLabel = plainLabel().apply { foreground = ChatTheme.muted }
     private val backButton = FlatButton(icon = AllIcons.General.ChevronLeft, tooltip = "Vorherige Frage", surface = 1, compact = true) { back() }
     private val collapseButton = FlatButton(icon = AllIcons.General.ChevronDown, tooltip = "Optionen einklappen", surface = 1, compact = true) { toggleCollapsed() }
     private val skipButton = FlatButton("Überspringen", tooltip = "Ohne Antwort fortfahren – das Modell trifft eigene Annahmen", surface = 1) { skip() }

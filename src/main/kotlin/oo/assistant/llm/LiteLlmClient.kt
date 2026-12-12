@@ -4,10 +4,10 @@ import com.intellij.openapi.diagnostic.logger
 import com.intellij.util.net.JdkProxyProvider
 import com.intellij.util.net.ssl.CertificateManager
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -28,6 +28,9 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
 import java.time.Duration
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLContext
 
 /**
@@ -51,6 +54,7 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
             "stream" to JsonPrimitive(true),
             "stream_options" to buildJsonObject { put("include_usage", true) },
         ))
+        val idle = idleTimeoutOverride ?: timeout
         var attempt = 0
         while (true) {
             attempt++
@@ -60,9 +64,9 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
                 val response = send(post("/chat/completions", streamingBody.toString()))
                 if (response.statusCode() !in 200..299) {
                     val errorText = response.body().use { it.readBytes().toString(StandardCharsets.UTF_8) }
-                    throw httpError(response.statusCode(), errorText)
+                    throw httpError(response.statusCode(), errorText, response.location())
                 }
-                readLines(response.body()) { line ->
+                readLines(response.body(), idle) { line ->
                     val delta = accumulator.acceptLine(line)
                     if (delta != null) {
                         receivedData = true
@@ -72,14 +76,19 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
                 }
                 return@withContext accumulator.result()
             } catch (e: LlmException) {
+                ensureActive()
                 val retryable = e.statusCode == 429 || (e.statusCode ?: 0) >= 500
                 if (!retryable || receivedData || attempt >= MAX_ATTEMPTS) throw e
                 LOG.info("LiteLLM-Anfrage fehlgeschlagen (${e.statusCode}), Versuch $attempt – erneuter Versuch")
                 delay(1000L * attempt * attempt)
             } catch (e: java.io.IOException) {
+                // Abbruch (Stopp-Button) schließt den Stream → IOException; das ist kein Fall für den Retry
+                ensureActive()
                 if (receivedData || attempt >= MAX_ATTEMPTS) {
+                    if (e is IdleTimeoutException) throw LlmException(e.message.orEmpty(), cause = e)
                     throw LlmException("Verbindung zu LiteLLM fehlgeschlagen: ${e.message}", cause = e)
                 }
+                LOG.info("LiteLLM-Verbindung fehlgeschlagen (${e.message}), Versuch $attempt – erneuter Versuch")
                 delay(1000L * attempt)
             }
         }
@@ -194,31 +203,67 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
     private suspend fun sendString(request: HttpRequest): String {
         val response = send(request)
         val text = response.body().use { it.readBytes().toString(StandardCharsets.UTF_8) }
-        if (response.statusCode() !in 200..299) throw httpError(response.statusCode(), text)
+        if (response.statusCode() !in 200..299) throw httpError(response.statusCode(), text, response.location())
         return text
     }
 
-    private suspend fun readLines(stream: InputStream, onLine: (String) -> Unit) {
-        val job = currentCoroutineContext().job
-        // Abbruch (Stop-Button) schließt den Stream und beendet damit das blockierende Lesen.
-        val handle = job.invokeOnCompletion { runCatching { stream.close() } }
-        try {
-            BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
+    /** Ziel einer Weiterleitung (Redirects werden bewusst nicht verfolgt, damit der API-Key nicht weitergereicht wird). */
+    private fun HttpResponse<*>.location(): String? = headers().firstValue("Location").orElse(null)
+
+    /**
+     * Liest den Stream zeilenweise; das blockierende Lesen läuft im IO-Thread, [onLine] wird dort aufgerufen.
+     * Ein Wächter schließt den Stream sofort, wenn die Coroutine abgebrochen wird (Stopp-Button) oder länger
+     * als [idle] keine Zeile mehr kam – das blockierende `readLine()` endet dann mit einer IOException.
+     * Bei Abbruch wird eine CancellationException geworfen, bei Leerlauf eine [IdleTimeoutException].
+     */
+    private suspend fun readLines(stream: InputStream, idle: Duration, onLine: (String) -> Unit): Unit = coroutineScope {
+        val idleNanos = idle.toNanos().coerceAtLeast(1)
+        val lastLine = AtomicLong(System.nanoTime())
+        val idleExpired = AtomicBoolean(false)
+        val watcher = launch {
+            try {
                 while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val line = reader.readLine() ?: break
-                    onLine(line)
+                    val remaining = idleNanos - (System.nanoTime() - lastLine.get())
+                    if (remaining <= 0) {
+                        idleExpired.set(true)
+                        break
+                    }
+                    delay(TimeUnit.NANOSECONDS.toMillis(remaining) + 1)
+                }
+            } finally {
+                // Auch bei Abbruch: Schließen beendet das blockierende Lesen sofort
+                runCatching { stream.close() }
+            }
+        }
+        try {
+            runInterruptible(Dispatchers.IO) {
+                BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        lastLine.set(System.nanoTime())
+                        onLine(line)
+                    }
                 }
             }
         } catch (e: java.io.IOException) {
-            currentCoroutineContext().ensureActive()
+            // Durch Abbruch geschlossen → CancellationException statt Verbindungsfehler
+            ensureActive()
+            if (idleExpired.get()) throw idleTimeout(idle)
             throw e
         } finally {
-            handle.dispose()
+            watcher.cancel()
         }
+        ensureActive()
+        if (idleExpired.get()) throw idleTimeout(idle)
     }
 
-    private fun httpError(status: Int, body: String): LlmException {
+    private fun idleTimeout(idle: Duration) =
+        IdleTimeoutException("Keine Daten von LiteLLM seit ${idle.toSeconds()} s – Verbindung abgebrochen.")
+
+    /** Leerlauf im Stream; vor dem ersten Datenpaket greift der normale Retry für Verbindungsfehler. */
+    private class IdleTimeoutException(message: String) : java.io.IOException(message)
+
+    private fun httpError(status: Int, body: String, location: String? = null): LlmException {
         val message = try {
             val obj = StreamAccumulator.json.parseToJsonElement(body).asObjectOrNull()
             (obj?.get("error") as? JsonObject)?.str("message") ?: obj?.str("detail") ?: body
@@ -226,19 +271,25 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
             body
         }.take(800)
         val hint = when (status) {
+            in 300..399 -> " (Weiterleitung nach ${location ?: "unbekanntes Ziel"} – Basis-URL in den Einstellungen prüfen)"
             401, 403 -> " (API-Key prüfen)"
             404 -> " (URL oder Modellname prüfen)"
             407 -> " (Proxy-Authentifizierung in den IDE-Einstellungen prüfen)"
             429 -> " (Rate-Limit/Budget erreicht)"
             else -> ""
         }
-        return LlmException("LiteLLM-Fehler $status$hint: $message", status)
+        val detail = if (message.isBlank()) "" else ": $message"
+        return LlmException("LiteLLM-Fehler $status$hint$detail", status)
     }
 
     companion object {
         private val LOG = logger<LiteLlmClient>()
         private const val MAX_ATTEMPTS = 3
         private val REASONING_FLAG = Regex("supports_([a-z]+)_reasoning_effort")
+
+        /** Nur für Tests: ersetzt das Leerlauf-Timeout zwischen zwei Stream-Zeilen (Standard: Anfrage-Timeout). */
+        @Volatile
+        internal var idleTimeoutOverride: Duration? = null
 
         @Volatile
         private var client: HttpClient? = null
@@ -258,7 +309,8 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
                     .authenticator(proxy.authenticator)
                     .sslContext(ssl)
                     .version(HttpClient.Version.HTTP_1_1)
-                    .followRedirects(HttpClient.Redirect.NORMAL)
+                    // Keine Weiterleitungen: sonst ginge der Bearer-Key an ein fremdes Ziel (3xx → Fehlermeldung)
+                    .followRedirects(HttpClient.Redirect.NEVER)
                     .build()
                 client = created
                 clientSsl = ssl

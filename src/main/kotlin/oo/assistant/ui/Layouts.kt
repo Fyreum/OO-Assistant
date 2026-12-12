@@ -1,17 +1,25 @@
 package oo.assistant.ui
 
+import com.intellij.util.ui.ExtendableHTMLViewFactory
 import com.intellij.util.ui.HTMLEditorKitBuilder
 import com.intellij.util.ui.JBUI
 import java.awt.Component
 import java.awt.Container
 import java.awt.Dimension
+import java.awt.Graphics
 import java.awt.LayoutManager
 import java.awt.Rectangle
+import java.awt.Shape
 import javax.swing.JEditorPane
 import javax.swing.JPanel
 import javax.swing.Scrollable
 import javax.swing.SwingConstants
 import javax.swing.event.HyperlinkEvent
+import javax.swing.text.Element
+import javax.swing.text.Position
+import javax.swing.text.StyleConstants
+import javax.swing.text.View
+import javax.swing.text.html.HTML
 
 /**
  * Vertikaler Stapel: jedes Kind bekommt die volle Breite und seine bevorzugte Höhe *für diese Breite*
@@ -69,7 +77,15 @@ class ScrollablePanel(layout: LayoutManager) : JPanel(layout), Scrollable {
 /** HTML-Ansicht mit Zeilenumbruch, deren Höhe von der aktuellen Breite abhängt. */
 class WrappingHtmlPane(private val onLink: (String) -> Unit = {}) : JEditorPane() {
     init {
-        editorKit = HTMLEditorKitBuilder().withWordWrapViewFactory().build()
+        // Wie withWordWrapViewFactory() (Standard-Erweiterungen + WORD_WRAP in derselben Reihenfolge), aber Bilder,
+        // Objekte und Formularelemente werden nie dargestellt: Swing würde Bild-URLs sonst selbst nachladen bzw.
+        // classid-Klassen instanziieren. Die erste Erweiterung mit Ergebnis gewinnt – daher steht BLOCK_EMBEDDED vorn.
+        val ext = ExtendableHTMLViewFactory.Extensions
+        editorKit = HTMLEditorKitBuilder().replaceViewFactoryExtensions(
+            BLOCK_EMBEDDED,
+            ext.ICONS, ext.HIDPI_IMAGES, ext.INLINE_VIEW_EX, ext.WBR_SUPPORT, ext.PARAGRAPH_VIEW_EX,
+            ext.LINE_VIEW_EX, ext.BLOCK_VIEW_EX, ext.FORM_VIEW_EX, ext.WORD_WRAP,
+        ).build()
         isEditable = false
         isOpaque = false
         border = JBUI.Borders.empty()
@@ -97,6 +113,33 @@ class WrappingHtmlPane(private val onLink: (String) -> Unit = {}) : JEditorPane(
         val h = view.getPreferredSpan(javax.swing.text.View.Y_AXIS).toInt()
         val insets = insets
         return Dimension(w, h + insets.top + insets.bottom)
+    }
+
+    private companion object {
+        val BLOCKED_TAGS: Set<HTML.Tag> = setOf(HTML.Tag.IMG, HTML.Tag.OBJECT, HTML.Tag.APPLET, HTML.Tag.INPUT, HTML.Tag.SELECT, HTML.Tag.TEXTAREA)
+
+        /** Muss als erste Erweiterung laufen: die erste Erweiterung mit Ergebnis gewinnt. */
+        val BLOCK_EMBEDDED: (Element, View) -> View? = { element, _ ->
+            val tag = element.attributes.getAttribute(StyleConstants.NameAttribute) as? HTML.Tag
+            if (tag != null && tag in BLOCKED_TAGS) EmptyView(element) else null
+        }
+    }
+}
+
+/** Unsichtbare Ansicht ohne Ausdehnung (Ersatz für Bild-, Objekt- und Formular-Ansichten). */
+private class EmptyView(element: Element) : View(element) {
+    override fun getPreferredSpan(axis: Int): Float = 0f
+
+    override fun paint(g: Graphics?, allocation: Shape?) {}
+
+    override fun modelToView(pos: Int, a: Shape?, b: Position.Bias?): Shape {
+        val r = a?.bounds ?: Rectangle()
+        return Rectangle(r.x, r.y, 0, r.height)
+    }
+
+    override fun viewToModel(x: Float, y: Float, a: Shape?, biasReturn: Array<Position.Bias>?): Int {
+        if (biasReturn != null && biasReturn.isNotEmpty()) biasReturn[0] = Position.Bias.Forward
+        return startOffset
     }
 }
 

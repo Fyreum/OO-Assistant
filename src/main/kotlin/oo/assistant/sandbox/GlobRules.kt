@@ -7,18 +7,31 @@ package oo.assistant.sandbox
  * - `config/secret.php` → verankert relativ zum Projekt-Root; `*` = beliebige Zeichen im Segment,
  *   doppelter Stern = beliebig viele Segmente
  * - `!muster`     → hebt einen vorherigen Treffer wieder auf (letzter Treffer gewinnt)
+ *
+ * Mit [layered] werden mehrere Ebenen (z. B. firmenweit, global, Projekt) getrennt ausgewertet:
+ * Ein Pfad ist gesperrt, sobald irgendeine Ebene ihn sperrt. `!` wirkt nur innerhalb der eigenen
+ * Ebene – ein über das Repository geteiltes `!muster` kann so keine globalen Sperren aufheben.
  */
-class GlobRules(patterns: List<String>) {
+class GlobRules private constructor(layerPatterns: Array<out List<String>>) {
     private data class Rule(val negate: Boolean, val regex: Regex, val basename: Boolean, val dirOnly: Boolean)
 
-    private val rules: List<Rule> = patterns.mapNotNull { parse(it) }
+    /** Eine einzige Ebene (bisheriges Verhalten). */
+    constructor(patterns: List<String>) : this(arrayOf(patterns))
 
-    val isEmpty: Boolean get() = rules.isEmpty()
+    private val layers: List<List<Rule>> =
+        layerPatterns.map { layer -> layer.mapNotNull { parse(it) } }.filter { it.isNotEmpty() }
+
+    val isEmpty: Boolean get() = layers.isEmpty()
 
     /** @param relativePath Pfad relativ zum Root mit `/` als Trenner. */
     fun matches(relativePath: String, isDirectory: Boolean = false): Boolean {
+        if (layers.isEmpty()) return false
         val segments = relativePath.replace('\\', '/').trim('/').split('/').filter { it.isNotEmpty() }
         if (segments.isEmpty()) return false
+        return layers.any { layerMatches(it, segments, isDirectory) }
+    }
+
+    private fun layerMatches(rules: List<Rule>, segments: List<String>, isDirectory: Boolean): Boolean {
         var result = false
         for (rule in rules) {
             if (ruleMatches(rule, segments, isDirectory)) result = !rule.negate
@@ -39,6 +52,12 @@ class GlobRules(patterns: List<String>) {
     }
 
     companion object {
+        /**
+         * Mehrere getrennt ausgewertete Ebenen: gesperrt, wenn eine Ebene sperrt;
+         * Negationen (`!`) heben nur Treffer derselben Ebene auf.
+         */
+        fun layered(vararg layers: List<String>): GlobRules = GlobRules(layers)
+
         private fun parse(raw: String): Rule? {
             var p = raw.trim()
             if (p.isEmpty() || p.startsWith("#")) return null

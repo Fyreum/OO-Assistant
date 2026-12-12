@@ -80,6 +80,8 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
     }
 
     fun delete(id: String) {
+        // Den laufenden Chat nicht unter dem Agenten wegziehen
+        if (isRunning && current.id == id) return
         store.delete(id)
         readCaches.remove(id)
         if (current.id == id) newChat()
@@ -156,8 +158,11 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
         current.reasoningEffort = effort
     }
 
+    /** Setzt den Modus des aktuellen Chats; nur bei echter Änderung folgt [AgentEvent.ModeChanged]. */
     fun setMode(mode: ChatMode) {
+        if (current.mode == mode) return
         current.mode = mode
+        emit(AgentEvent.ModeChanged(mode))
     }
 
     // ------------------------------------------------------------ Anhänge im Eingabefeld
@@ -277,6 +282,8 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
 
     /** Übernimmt geänderte Regeln (bewusster Cache-Neuaufbau). */
     fun reloadRules() {
+        // Kontext eines laufenden Agenten nicht austauschen
+        if (isRunning) return
         scope.launch {
             freezeContext(current)
             persist()
@@ -292,6 +299,8 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
             if (rules.text.isNotBlank()) append("\n\n# Project rules (follow them)\n").append(rules.text)
         }
         conv.frozenRulesHash = rules.hash
+        // Übersprungene Regeldateien (gesperrt, zu groß, außerhalb des Projekts) sichtbar machen
+        rules.warnings.forEach { append(ChatMessage(Role.NOTICE, content = it, isError = true)) }
     }
 
     private suspend fun generateTitle(conv: Conversation) {

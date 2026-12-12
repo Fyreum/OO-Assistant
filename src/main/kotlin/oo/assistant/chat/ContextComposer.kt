@@ -50,12 +50,19 @@ object ContextComposer {
                 editor.caretLine?.let { sb.append(" (caret line ").append(it).append(')') }
                 sb.append('\n')
                 if (editor.selectionStart != null && editor.selectionEnd != null) {
+                    val from = editor.selectionStart
+                    val to = min(editor.selectionEnd, from + settings.maxReadWindowLines - 1)
                     val text = readAction {
                         val doc = ToolSupport.document(file)
-                        val to = min(editor.selectionEnd, editor.selectionStart + settings.maxReadWindowLines - 1)
-                        ToolSupport.numbered(doc, editor.selectionStart, to)
+                        ToolSupport.numbered(doc, from, to)
                     }
-                    sb.append("selection ($rel lines ${editor.selectionStart}-${editor.selectionEnd}):\n").append(text)
+                    // Gekürzte Auswahl ehrlich beschriften, damit das Modell den Rest gezielt nachliest
+                    val label = if (to < editor.selectionEnd) {
+                        "selection ($rel lines $from-$to of selected $from-${editor.selectionEnd}, truncated – read the rest with read_file)"
+                    } else {
+                        "selection ($rel lines $from-${editor.selectionEnd})"
+                    }
+                    sb.append(label).append(":\n").append(text)
                 }
             } catch (_: AccessDeniedException) {
                 // Gesperrte Datei im Editor: nicht erwähnen

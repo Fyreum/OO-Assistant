@@ -43,6 +43,64 @@ class StreamAccumulatorTest {
     }
 
     @Test
+    fun `full function name repeated in every chunk is not duplicated`() {
+        val acc = StreamAccumulator()
+        listOf(
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read_file","arguments":"\"a.php\"}"}}]}}]}""",
+        ).forEach { acc.acceptLine(it) }
+        assertEquals(listOf(ToolCall("call_a", "read_file", "{\"path\":\"a.php\"}")), acc.result().toolCalls)
+    }
+
+    @Test
+    fun `cumulative function name replaces and fragments are appended`() {
+        val acc = StreamAccumulator()
+        listOf(
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read_f"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"search_"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"text","arguments":"{}"}}]}}]}""",
+        ).forEach { acc.acceptLine(it) }
+        val calls = acc.result().toolCalls
+        assertEquals(listOf("read_file", "search_text"), calls.map { it.name })
+        assertEquals("{}", calls[0].arguments)
+    }
+
+    @Test
+    fun `parallel calls sharing the same index are split by id`() {
+        val acc = StreamAccumulator()
+        listOf(
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.php\"}"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b","function":{"name":"search_text","arguments":"{\"query\":"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]}}]}""",
+            """data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""",
+        ).forEach { acc.acceptLine(it) }
+        assertEquals(
+            listOf(
+                ToolCall("call_a", "read_file", "{\"path\":\"a.php\"}"),
+                ToolCall("call_b", "search_text", "{\"query\":\"x\"}"),
+            ),
+            acc.result().toolCalls,
+        )
+    }
+
+    @Test
+    fun `id arriving after the first chunk does not start a new call`() {
+        val acc = StreamAccumulator()
+        listOf(
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_late","function":{"arguments":"{}"}}]}}]}""",
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":2,"function":{"name":"list_files"}}]}}]}""",
+        ).forEach { acc.acceptLine(it) }
+        assertEquals(
+            listOf(ToolCall("call_late", "read_file", "{}"), ToolCall("call_2", "list_files", "{}")),
+            acc.result().toolCalls,
+        )
+    }
+
+    @Test
     fun `parses anthropic style cache usage`() {
         val acc = StreamAccumulator()
         acc.acceptLine("""data: {"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":1,"cache_read_input_tokens":400,"cache_creation_input_tokens":50}}""")

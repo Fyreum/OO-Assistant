@@ -216,7 +216,10 @@ class FileChip(
         val html = if (suffix == null) label else
             "<html><nobr>${com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(label)}&nbsp;" +
                 "<span style=\"color:${ColorUtil.toHtmlColor(ChatTheme.muted)}\">${com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(suffix)}</span></nobr></html>"
-        val text = JBLabel(html, icon ?: FileIcons.forPath(project, path, isDirectory), JBLabel.LEFT).apply {
+        val text = JBLabel("", icon ?: FileIcons.forPath(project, path, isDirectory), JBLabel.LEFT).apply {
+            // Ohne Zusatz ist der Text ein reiner Dateiname – nie als HTML interpretieren
+            if (suffix == null) disableHtml()
+            this.text = html
             font = ChatTheme.smallFont()
             iconTextGap = JBUI.scale(4)
         }
@@ -235,6 +238,27 @@ class FileChip(
         }
     }
 }
+
+/**
+ * Swing interpretiert Label-Texte, die mit `<html>` beginnen, als HTML (inkl. nachgeladener Bilder).
+ * Für Texte aus Modellantworten, Tool-Ergebnissen oder Fehlermeldungen abschalten – vor dem Setzen des Texts.
+ */
+fun <T : JComponent> T.disableHtml(): T = apply { putClientProperty("html.disable", true) }
+
+/** Label, das seinen Text immer wörtlich anzeigt (für Fremdtexte wie Chat-Titel, Rückfragen, Fehlermeldungen). */
+fun plainLabel(text: String = "", icon: Icon? = null): JBLabel = JBLabel().disableHtml().apply {
+    this.icon = icon
+    this.text = text
+}
+
+/**
+ * Für Stellen ohne `html.disable` (Tooltips, Listen-Renderer): verhindert, dass ein Fremdtext als HTML gilt
+ * (Swing prüft nur, ob der Text mit `<html>` beginnt).
+ */
+fun noHtml(text: String): String =
+    if (text.trimStart().startsWith("<html", ignoreCase = true)) ZERO_WIDTH_SPACE + text.trimStart() else text
+
+private val ZERO_WIDTH_SPACE = Char(0x200B).toString()
 
 /** Flacher Icon-Button (Hintergrund-Hover statt Rahmen). */
 fun iconButton(icon: Icon, tooltip: String, surface: Int = 0, action: () -> Unit): FlatButton =

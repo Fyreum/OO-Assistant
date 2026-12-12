@@ -17,7 +17,10 @@ import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.datatransfer.StringSelection
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import javax.swing.JPanel
+import javax.swing.SwingUtilities
 import kotlin.math.roundToInt
 
 /** Code-Block mit IDE-Syntax-Highlighting, Kopieren und Einfügen an Cursor. */
@@ -55,9 +58,11 @@ class CodeBlockView(private val project: Project, language: String, code: String
             editor.setBorder(JBUI.Borders.empty())
             editor.scrollPane.border = JBUI.Borders.empty()
             editor.scrollPane.horizontalScrollBarPolicy = javax.swing.ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
-            editor.scrollPane.viewport.addComponentListener(object : java.awt.event.ComponentAdapter() {
-                override fun componentResized(e: java.awt.event.ComponentEvent) = updateHorizontalScrollbar()
+            editor.scrollPane.viewport.addComponentListener(object : ComponentAdapter() {
+                override fun componentResized(e: ComponentEvent) = updateHorizontalScrollbar()
             })
+            // Neuer Editor (auch nach erneutem addNotify): nach dem ersten Layout prüfen
+            scheduleScrollbarUpdate()
             editor.scrollPane.verticalScrollBarPolicy = javax.swing.ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED
             return editor
         }
@@ -74,10 +79,21 @@ class CodeBlockView(private val project: Project, language: String, code: String
         isViewer = true
     }
 
+    /** Prüfung der horizontalen Scrollbar ist bereits für den nächsten EDT-Durchlauf eingeplant. */
+    private var scrollbarUpdatePending = false
+
     init {
         // Innenabstand >= Radius*(1-1/sqrt 2): Inhalt bleibt innerhalb der abgerundeten Ecken
         border = JBUI.Borders.empty(INSET)
         field.border = JBUI.Borders.empty()
+        // Der Viewport meldet nicht jede Größenänderung (z. B. erstes Layout, schmaleres Fenster):
+        // daher auch bei Größenänderung des Felds und des Blocks selbst prüfen
+        val resizeListener = object : ComponentAdapter() {
+            override fun componentResized(e: ComponentEvent) = scheduleScrollbarUpdate()
+            override fun componentShown(e: ComponentEvent) = scheduleScrollbarUpdate()
+        }
+        field.addComponentListener(resizeListener)
+        addComponentListener(resizeListener)
         val header = JPanel(BorderLayout()).apply {
             isOpaque = false
             border = JBUI.Borders.empty(2, ChatTheme.PAD_H - INSET, 0, 0)
@@ -107,7 +123,23 @@ class CodeBlockView(private val project: Project, language: String, code: String
         field.text = newCode
         updateExpand()
         updateHorizontalScrollbar()
+        scheduleScrollbarUpdate()
         revalidate()
+    }
+
+    override fun addNotify() {
+        super.addNotify()
+        scheduleScrollbarUpdate()
+    }
+
+    /** Prüft nach dem anstehenden Layout (gebündelt, höchstens einmal pro EDT-Durchlauf). */
+    private fun scheduleScrollbarUpdate() {
+        if (scrollbarUpdatePending) return
+        scrollbarUpdatePending = true
+        SwingUtilities.invokeLater {
+            scrollbarUpdatePending = false
+            updateHorizontalScrollbar()
+        }
     }
 
     /**
@@ -116,13 +148,16 @@ class CodeBlockView(private val project: Project, language: String, code: String
      */
     private fun updateHorizontalScrollbar() {
         val editor = field.editor as? EditorEx ?: return
+        if (editor.isDisposed) return
         val viewport = editor.scrollPane.viewport
-        if (viewport.width <= 0) return
+        // Vor dem ersten Layout des Viewports die Feldbreite verwenden
+        val available = viewport.width.takeIf { it > 0 } ?: (field.width - field.insets.left - field.insets.right)
+        if (available <= 0) return
         val widest = runReadActionBlocking {
             val doc = editor.document
             (0 until doc.lineCount).maxOfOrNull { editor.offsetToXY(doc.getLineEndOffset(it)).x } ?: 0
         }
-        val policy = if (widest + JBUI.scale(4) > viewport.width) javax.swing.ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED
+        val policy = if (widest + JBUI.scale(4) > available) javax.swing.ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED
         else javax.swing.ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
         if (editor.scrollPane.horizontalScrollBarPolicy != policy) {
             editor.scrollPane.horizontalScrollBarPolicy = policy

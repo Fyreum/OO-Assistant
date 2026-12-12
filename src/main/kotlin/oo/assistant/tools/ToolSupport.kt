@@ -6,6 +6,9 @@ import com.intellij.ide.util.treeView.smartTree.TreeElement
 import com.intellij.lang.LanguageStructureViewBuilder
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
@@ -16,6 +19,13 @@ import com.intellij.psi.PsiManager
 import com.intellij.psi.PsiNamedElement
 import com.intellij.psi.PsiWhiteSpace
 import com.intellij.psi.util.PsiTreeUtil
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import oo.assistant.sandbox.ToolInputException
 
 /** Gemeinsame Helfer für Tools. Alle Funktionen erwarten eine Read-Action, sofern nicht anders angegeben. */
@@ -157,4 +167,77 @@ object ToolSupport {
     }
 
     fun flatten(nodes: List<OutlineNode>): List<OutlineNode> = nodes.flatMap { listOf(it) + flatten(it.children) }
+
+    // ------------------------------------------------------------ Blockierende IDE-Prozesse
+
+    /**
+     * Führt [block] blockierend auf `Dispatchers.IO` unter [indicator] aus (keine Read-Action nötig).
+     *
+     * Wird die Coroutine abgebrochen (Stopp-Button), wird der Indikator sofort gecancelt, sodass Suche/Analyse
+     * abbrechen. `job.invokeOnCompletion` käme zu spät: Der Job ist erst fertig, wenn der blockierende Block endet.
+     * Der Thread wird bewusst nicht unterbrochen (Thread.interrupt kann NIO-Kanäle der Index-Speicher schließen).
+     * Eine [ProcessCanceledException] infolge des Abbruchs wird als CancellationException weitergereicht.
+     */
+    suspend fun <T> runWithIndicator(indicator: ProgressIndicator, block: () -> T): T = coroutineScope {
+        // UNDISPATCHED: Der Watcher betritt sofort den try-Block – auch bei bereits abgebrochener Coroutine
+        // läuft damit das finally und cancelt den Indikator.
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                indicator.cancel()
+            }
+        }
+        try {
+            withContext(Dispatchers.IO) {
+                ProgressManager.getInstance().runProcess<T>({ block() }, indicator)
+            }
+        } catch (e: ProcessCanceledException) {
+            ensureActive() // Abbruch durch den Nutzer → CancellationException statt Tool-Fehler
+            throw e
+        } finally {
+            watcher.cancel()
+        }
+    }
+}
+
+/** Ein regulärer Ausdruck hat sein Zeitbudget überschritten (siehe [DeadlineCharSequence]). */
+class RegexTimeoutException : RuntimeException("Zeitbudget für den regulären Ausdruck überschritten.")
+
+/**
+ * CharSequence-Hülle für das Matching vom Modell gelieferter regulärer Ausdrücke: prüft bei jedem
+ * ~1000. Zeichenzugriff die Deadline ([deadlineNanos], absoluter Wert von [System.nanoTime]) sowie
+ * Abbruch ([checkCancel]). Katastrophales Backtracking endet so mit [RegexTimeoutException], statt
+ * einen Thread (oder gar die IDE) zu blockieren. Nicht thread-sicher – eine Instanz pro Matching-Thread.
+ */
+class DeadlineCharSequence(
+    private val base: CharSequence,
+    private val deadlineNanos: Long,
+    private val checkCancel: () -> Unit = { ProgressManager.checkCanceled() },
+) : CharSequence {
+    private var accesses = 0
+
+    override val length: Int get() = base.length
+
+    override fun get(index: Int): Char {
+        if ((++accesses and CHECK_MASK) == 0) check()
+        return base[index]
+    }
+
+    override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
+        DeadlineCharSequence(base.subSequence(startIndex, endIndex), deadlineNanos, checkCancel)
+
+    override fun toString(): String = base.toString()
+
+    /** Prüft Abbruch und Deadline sofort (z. B. zwischen zwei Zeilen). */
+    fun check() {
+        checkCancel()
+        if (System.nanoTime() - deadlineNanos > 0) throw RegexTimeoutException()
+    }
+
+    companion object {
+        private const val CHECK_MASK = 1023
+
+        fun deadlineAfterMillis(millis: Long): Long = System.nanoTime() + millis * 1_000_000
+    }
 }

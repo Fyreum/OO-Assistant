@@ -24,6 +24,7 @@ import com.intellij.ui.components.panels.HorizontalLayout
 import com.intellij.util.ui.JBUI
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -71,7 +72,8 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         verticalScrollBar.unitIncrement = JBUI.scale(16)
         viewport.background = ChatTheme.background
     }
-    private val titleLabel = JBLabel().apply { border = JBUI.Borders.emptyLeft(ChatTheme.OUTER) }
+    /** Titel kann vom Modell stammen – nie als HTML interpretieren. */
+    private val titleLabel = plainLabel().apply { border = JBUI.Borders.emptyLeft(ChatTheme.OUTER) }
     private val composer = ComposerPanel(
         project,
         onSend = { send(null) },
@@ -119,6 +121,13 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private val toolOwners = HashMap<String, ToolGroupView>()
     private val questionLogs = HashMap<String, QuestionLogView>()
     private val streamTimer = Timer(70) { flushStream() }.apply { isRepeats = false }
+
+    /** Tool-Liste für die Beschreibung der Aufrufe (einmal pro Panel statt pro Zeile). */
+    private val tools by lazy { ToolRegistry.tools(project) }
+
+    /** Laufzustand laut letztem [AgentEvent.RunStateChanged] (der Job ist beim Ereignis evtl. noch aktiv). */
+    private var running = service.isRunning
+    private var reviewJob: Job? = null
 
     init {
         Disposer.register(parent, this)
@@ -174,7 +183,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             addSeparator()
             add(action("Projektregeln neu laden", AllIcons.Actions.Refresh) { reloadRules() })
             add(action("Regeldatei öffnen/anlegen", AllIcons.Actions.MenuOpen) { RulesFile.openOrCreate(project) })
-            add(action("Einstellungen", AllIcons.General.Settings) {
+            add(action("Einstellungen", AllIcons.General.Settings, enabledWhileRunning = true) {
                 ShowSettingsUtil.getInstance().showSettingsDialog(project, "OO-Assistant")
             })
         }
@@ -187,13 +196,15 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         }
     }
 
-    private fun action(text: String, icon: javax.swing.Icon, run: () -> Unit) = object : DumbAwareAction(text, null, icon) {
-        override fun actionPerformed(e: AnActionEvent) = run()
-        override fun update(e: AnActionEvent) {
-            e.presentation.isEnabled = !service.isRunning || text == "Einstellungen"
+    /** Kopfzeilen-Aktion; während eines Laufs deaktiviert, sofern nicht [enabledWhileRunning]. */
+    private fun action(text: String, icon: javax.swing.Icon, enabledWhileRunning: Boolean = false, run: () -> Unit) =
+        object : DumbAwareAction(text, null, icon) {
+            override fun actionPerformed(e: AnActionEvent) = run()
+            override fun update(e: AnActionEvent) {
+                e.presentation.isEnabled = enabledWhileRunning || !service.isRunning
+            }
+            override fun getActionUpdateThread() = ActionUpdateThread.EDT
         }
-        override fun getActionUpdateThread() = ActionUpdateThread.EDT
-    }
 
     private fun showHistory() {
         val items = service.history()
@@ -205,7 +216,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         JBPopupFactory.getInstance().createPopupChooserBuilder(items)
             .setTitle("Chat-Verlauf")
             .setRenderer(textListCellRenderer<ConversationSummary> { value ->
-                "${value.title}  ·  ${format.format(Date(value.updatedAt))}  ·  ${value.messageCount} Nachrichten"
+                noHtml("${value.title}  ·  ${format.format(Date(value.updatedAt))}  ·  ${value.messageCount} Nachrichten")
             })
             .setNamerForFiltering { it.title }
             .setItemChosenCallback { service.open(it.id) }
@@ -265,7 +276,8 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             service.setAttachments(edit.draftAttachments)
             return
         }
-        service.send(text, attachments, editorContext)
+        // Nur bei Erfolg leeren – sonst (z. B. kein Modell gewählt) bleiben Text und Anhänge erhalten
+        if (!service.send(text, attachments, editorContext)) return
         if (override == null) composer.input.text = ""
         service.clearAttachments()
     }
@@ -410,6 +422,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         if (conv.messages.isEmpty()) messages.add(welcomeView())
         synchronized(conv) { conv.messages.toList() }.forEachIndexed { i, msg -> render(msg, live = false, index = i) }
         if (!service.isRunning) stopRunningViews()
+        updateContinueButtons()
         messages.revalidate()
         messages.repaint()
         scrollToBottom(force = true)
@@ -472,10 +485,22 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             }
             Role.NOTICE -> {
                 val compaction = msg.compaction
-                messages.add(if (compaction != null) CompactionView(project, msg.content.orEmpty(), compaction) else NoticeView(msg.content.orEmpty(), msg.isError))
+                messages.add(
+                    if (compaction != null) CompactionView(project, msg.content.orEmpty(), compaction)
+                    else NoticeView(msg.content.orEmpty(), msg.isError, index, onContinue = if (msg.continueHint) ({ send(CONTINUE_TEXT) }) else null),
+                )
             }
         }
         messages.revalidate()
+    }
+
+    /** „Weiter“ nur am letzten Eintrag des Chats und nur, solange kein Lauf aktiv ist. */
+    private fun updateContinueButtons() {
+        val conv = service.current
+        val lastIndex = synchronized(conv) { conv.messages.lastIndex }
+        for (c in messages.components) {
+            if (c is NoticeView) c.setContinueAvailable(!running && c.index == lastIndex)
+        }
     }
 
     private fun args(call: ToolCall): kotlinx.serialization.json.JsonObject? = try {
@@ -485,7 +510,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     }
 
     private fun describe(call: ToolCall): String = try {
-        args(call)?.let { a -> ToolRegistry.tools(project).firstOrNull { it.name == call.name }?.describeCall(a) } ?: ""
+        args(call)?.let { a -> tools.firstOrNull { it.name == call.name }?.describeCall(a) } ?: ""
     } catch (_: Exception) {
         ""
     }
@@ -522,6 +547,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             is AgentEvent.MessageAdded -> {
                 if (event.message.role == Role.ASSISTANT) flushStream()
                 render(event.message, live = true, index = event.index)
+                updateContinueButtons()
                 scrollToBottom()
             }
             AgentEvent.StreamStarted -> {
@@ -547,6 +573,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             is AgentEvent.QuestionAsked -> showQuestion(event.question)
             is AgentEvent.QuestionClosed -> composer.hideQuestion(event.id)
             is AgentEvent.RunStateChanged -> {
+                running = event.running
                 composer.setRunning(event.running)
                 if (!event.running) {
                     flushStream()
@@ -562,6 +589,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                     cancelEdit()
                     composer.statusLabel.text = "Arbeitet…"
                 }
+                updateContinueButtons()
             }
             is AgentEvent.UsageUpdated -> {
                 val cache = if (event.last.promptTokens > 0) " · Cache ${(event.last.cacheHitRate * 100).toInt()}%" else ""
@@ -569,6 +597,8 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             }
             is AgentEvent.Status -> composer.statusLabel.text = event.text ?: ""
             AgentEvent.AttachmentsChanged -> composer.refreshChips()
+            // Modus von außen geändert (z. B. „Auswahl erklären“): nur die Anzeige nachziehen, kein Rückruf an den Service
+            is AgentEvent.ModeChanged -> if (composer.mode != event.mode) composer.mode = event.mode
         }
     }
 
@@ -598,7 +628,9 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     // ------------------------------------------------------------------ Review-Banner
 
     private fun updateReviewBanner() {
-        uiScope.launch {
+        // Nur der letzte Aufruf zählt (Änderungen kommen oft in schneller Folge)
+        reviewJob?.cancel()
+        reviewJob = uiScope.launch {
             val pending = changes.pendingChanges()
             reviewBanner.removeAll()
             if (pending.isEmpty() || service.isRunning) {
@@ -648,7 +680,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 updateReasoningLevels()
             } catch (e: Exception) {
                 composer.statusLabel.text = "Modelle nicht ladbar"
-                composer.statusLabel.toolTipText = e.message
+                composer.statusLabel.toolTipText = e.message?.let { noHtml(it) }
             }
         }
     }
@@ -659,6 +691,9 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     }
 
     private companion object {
+        /** Text des „Weiter“-Buttons unter Hinweisen zu unterbrochenen Läufen. */
+        const val CONTINUE_TEXT = "Weiter"
+
         /** `/compact [Fokus]` – manuelle Komprimierung mit optionalen Anweisungen (wie in Claude Code). */
         val COMPACT_COMMAND = Regex("""^/(?:compact|komprimieren)(?:\s+([\s\S]*))?$""", RegexOption.IGNORE_CASE)
     }

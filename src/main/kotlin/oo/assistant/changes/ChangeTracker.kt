@@ -27,6 +27,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import oo.assistant.sandbox.ProjectSandbox
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -190,8 +191,10 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
     // ----------------------------------------------------------- intern
 
     private suspend fun restore(snap: FileSnapshot) {
-        val base = project.basePath ?: return
-        val path = Path.of(base).resolve(snap.path)
+        val path = ProjectSandbox.get(project).projectPath(snap.path) ?: run {
+            LOG.warn("Review-Eintrag mit Pfad außerhalb des Projekts ignoriert: ${snap.path}")
+            return
+        }
         withContext(Dispatchers.EDT) {
             val existing = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
             write("OO-Assistant: Änderung verwerfen") {
@@ -230,8 +233,8 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
     }
 
     private fun findFile(relPath: String): VirtualFile? {
-        val base = project.basePath ?: return null
-        return LocalFileSystem.getInstance().refreshAndFindFileByNioFile(Path.of(base).resolve(relPath))
+        val path = ProjectSandbox.get(project).projectPath(relPath) ?: return null
+        return LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
     }
 
     private suspend fun currentContent(relPath: String): String? {

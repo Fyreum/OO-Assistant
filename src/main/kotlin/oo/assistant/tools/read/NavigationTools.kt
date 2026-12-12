@@ -16,6 +16,7 @@ import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.util.Processor
 import kotlinx.serialization.json.JsonObject
 import oo.assistant.sandbox.ToolInputException
+import oo.assistant.sandbox.toNioPathOrNull
 import oo.assistant.tools.AgentTool
 import oo.assistant.tools.ToolAccess
 import oo.assistant.tools.ToolContext
@@ -70,7 +71,10 @@ internal object PsiLocator {
         val end = ToolSupport.line(doc, range.last)
         if (!ctx.sandbox.isReadAllowed(file)) {
             // Außerhalb des Projekts (z. B. PHP-Stubs, Bibliotheken außerhalb) oder gesperrt: nur Signatur.
-            val inProject = file.path.startsWith(ctx.project.basePath.orEmpty())
+            // Pfad-basiert (nicht per String-Präfix: "/proj" vs. "/proj2", Groß-/Kleinschreibung unter Windows).
+            val root = runCatching { ctx.sandbox.policy().root }.getOrNull()
+            val nio = file.toNioPathOrNull()
+            val inProject = root != null && nio != null && nio.toAbsolutePath().normalize().startsWith(root)
             if (inProject) return "$name ($kind) – gesperrte Datei (Deny-List)"
             val signature = ToolSupport.lineText(doc, ToolSupport.line(doc, nav.textOffset)).trim().take(200)
             return "$name ($kind) – extern: ${file.name} (nur Signatur): $signature"

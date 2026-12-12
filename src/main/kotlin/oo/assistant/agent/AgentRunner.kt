@@ -103,7 +103,7 @@ class AgentRunner(
             while (true) {
                 iteration++
                 if (iteration > settings.maxIterations) {
-                    host.append(ChatMessage(Role.NOTICE, content = "Maximale Anzahl Agenten-Schritte (${settings.maxIterations}) erreicht. Mit „Weiter“ fortsetzen.", runId = runId))
+                    host.append(ChatMessage(Role.NOTICE, content = "Maximale Anzahl Agenten-Schritte (${settings.maxIterations}) erreicht. Mit „Weiter“ fortsetzen.", runId = runId, continueHint = true))
                     break
                 }
                 if (settings.autoCompact && compactionFailures < ContextManager.MAX_CONSECUTIVE_FAILURES &&
@@ -117,10 +117,18 @@ class AgentRunner(
                 val built = builder.build(conversation, model, toolDefinitions, settings.maxOutputTokens, previousBreakpoint, reasoningEffort)
                 host.emit(AgentEvent.StreamStarted)
                 val streamed = StringBuilder()
+                // Gedrosselt: jedes Event kopiert den Gesamttext und landet im EDT – pro Delta wäre das O(n²)
+                var lastEmitNanos = System.nanoTime() - STREAM_EMIT_INTERVAL_NANOS
+                var emittedLength = 0
                 val result = try {
                     client.streamChat(built.body) { delta ->
                         streamed.append(delta)
-                        host.emit(AgentEvent.StreamDelta(streamed.toString()))
+                        val now = System.nanoTime()
+                        if (now - lastEmitNanos >= STREAM_EMIT_INTERVAL_NANOS) {
+                            lastEmitNanos = now
+                            emittedLength = streamed.length
+                            host.emit(AgentEvent.StreamDelta(streamed.toString()))
+                        }
                     }
                 } catch (e: LlmException) {
                     // Reaktiv (wie Codex/Claude Code): Kontext übergelaufen → einmal komprimieren und erneut senden
@@ -132,6 +140,8 @@ class AgentRunner(
                     continue
                 }
                 overflowRetried = false
+                // Endstand nachreichen, falls das letzte Delta in die Drosselung fiel
+                if (streamed.length != emittedLength) host.emit(AgentEvent.StreamDelta(streamed.toString()))
                 previousBreakpoint = built.lastMessageIndex
                 val assistant = ChatMessage(
                     Role.ASSISTANT, content = result.content, toolCalls = result.toolCalls, runId = runId, mode = mode,
@@ -148,7 +158,7 @@ class AgentRunner(
 
                 if (result.toolCalls.isEmpty()) {
                     if (result.finishReason == "length") {
-                        host.append(ChatMessage(Role.NOTICE, content = "Antwort wurde wegen des Ausgabelimits abgeschnitten. Mit „Weiter“ fortsetzen.", runId = runId))
+                        host.append(ChatMessage(Role.NOTICE, content = "Antwort wurde wegen des Ausgabelimits abgeschnitten. Mit „Weiter“ fortsetzen.", runId = runId, continueHint = true))
                     }
                     break
                 }
@@ -278,5 +288,7 @@ class AgentRunner(
 
     companion object {
         private val LOG = logger<AgentRunner>()
+        /** Höchstens alle 50 ms ein StreamDelta-Event. */
+        private const val STREAM_EMIT_INTERVAL_NANOS = 50_000_000L
     }
 }

@@ -19,7 +19,6 @@ import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFileSystemItem
-import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.util.ui.JBUI
@@ -99,7 +98,8 @@ class ComposerPanel(
         onSelect = { onReasoningChanged(it) },
     )
 
-    val statusLabel = JBLabel()
+    /** Status- und Fehlertexte (teils vom Server/Agenten) – nie als HTML interpretieren. */
+    val statusLabel = plainLabel()
     /** Budget des API-Keys (rechts in der Optionsleiste). */
     val quota = QuotaButton()
     private val chips = JPanel(WrapLayout(JBUI.scale(4), JBUI.scale(4))).apply {

@@ -25,11 +25,13 @@ import oo.assistant.agent.RulesLoader
 import oo.assistant.llm.LiteLlmClient
 import oo.assistant.sandbox.ProjectSandbox
 import oo.assistant.settings.AssistantSettings
+import java.nio.file.InvalidPathException
 import java.nio.file.Path
 
 /**
  * Commit-Message aus dem Diff der ausgewählten Änderungen erzeugen (kleines Modell, Streaming ins Feld).
- * Dateien auf der Deny-List werden nur mit Namen erwähnt, nie mit Inhalt.
+ * Dateien auf der Deny-List werden nur mit Namen erwähnt, nie mit Inhalt; Dateien außerhalb des
+ * Projekts (weitere VCS-Roots) nur mit Dateinamen.
  */
 class GenerateCommitMessageAction : DumbAwareAction("Commit-Message erzeugen (OO-Assistant)", "Commit-Message aus den ausgewählten Änderungen erzeugen", AllIcons.Actions.Lightning) {
 
@@ -62,7 +64,7 @@ class GenerateCommitMessageAction : DumbAwareAction("Commit-Message erzeugen (OO
 
     private suspend fun generate(project: Project, document: Document, changes: List<Change>) {
         val settings = AssistantSettings.get()
-        val diff = DiffCollector.collect(project, changes)
+        val diff = DiffCollector.collect(project, changes, listOutsideFiles = true)
         val rules = RulesLoader.load(project).text
         val model = settings.smallModel?.takeIf { it.isNotBlank() } ?: settings.chatModel.orEmpty()
         if (model.isBlank()) throw IllegalStateException("Kein Modell konfiguriert.")
@@ -115,16 +117,25 @@ object DiffCollector {
     private const val MAX_TOTAL_CHARS = 60_000
     private val GENERATED = Regex("(composer\\.lock|package-lock\\.json|yarn\\.lock|pnpm-lock\\.yaml|\\.min\\.(js|css)|\\.map)$", RegexOption.IGNORE_CASE)
 
-    suspend fun collect(project: Project, changes: List<Change>): String = withContext(Dispatchers.IO) {
+    /**
+     * @param listOutsideFiles Dateien außerhalb des Projekts (weitere VCS-Roots) nur mit Dateinamen
+     *   nennen (für vom Nutzer ausgelöste Commit-Messages); false = komplett weglassen (Agent-Tools).
+     */
+    suspend fun collect(project: Project, changes: List<Change>, listOutsideFiles: Boolean = false): String = withContext(Dispatchers.IO) {
         val sandbox = ProjectSandbox.get(project)
         val policy = sandbox.policy()
         val sb = StringBuilder()
         val stats = StringBuilder("Geänderte Dateien:\n")
         for (change in changes.sortedBy { pathOf(it) }) {
-            val path = pathOf(change) ?: continue
-            val rel = policy.relative(Path.of(path))
+            val nio = nioPathOf(change) ?: continue
             val type = change.type.name.lowercase()
-            val allowed = policy.isReadAllowedRelative(rel)
+            if (!policy.isInsideRoot(nio)) {
+                if (listOutsideFiles) stats.append("- ${nio.fileName ?: "?"} ($type, außerhalb des Projekts – Inhalt ausgeblendet)\n")
+                continue
+            }
+            val rel = policy.relative(nio)
+            // Prüft auch den realen Pfad (Symlinks/Junctions aus dem Projekt heraus).
+            val allowed = policy.isReadAllowed(nio)
             if (!allowed) {
                 stats.append("- $rel ($type, Inhalt ausgeblendet – gesperrte Datei)\n")
                 continue
@@ -150,6 +161,15 @@ object DiffCollector {
 
     private fun pathOf(change: Change): String? =
         (change.afterRevision ?: change.beforeRevision)?.file?.path
+
+    /** Pfad einer Änderung als NIO-Pfad; null bei fehlendem oder ungültigem Pfad. */
+    fun nioPathOf(change: Change): Path? = pathOf(change)?.let { toNioPath(it) }
+
+    fun toNioPath(path: String): Path? = try {
+        Path.of(path)
+    } catch (_: InvalidPathException) {
+        null
+    }
 
     private fun content(revision: ContentRevision?): String? = try {
         revision?.content

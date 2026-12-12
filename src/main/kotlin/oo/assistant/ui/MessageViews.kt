@@ -105,8 +105,26 @@ class UserMessageView(
     }
 }
 
-/** Hinweis- oder Fehlerzeile (z. B. Abbruch, Zusammenfassung). */
-class NoticeView(text: String, isError: Boolean) : JPanel(BorderLayout(JBUI.scale(6), 0)) {
+/**
+ * Hinweis- oder Fehlerzeile (z. B. Abbruch, Zusammenfassung). Mit [onContinue] erscheint darunter „Weiter“
+ * (z. B. nach Schrittlimit oder abgeschnittener Antwort); sichtbar nur, solange [setContinueAvailable] es erlaubt.
+ */
+class NoticeView(
+    text: String,
+    isError: Boolean,
+    /** Index der Nachricht im Chat (-1 = unbekannt). */
+    val index: Int = -1,
+    onContinue: (() -> Unit)? = null,
+) : JPanel(BorderLayout(JBUI.scale(6), 0)) {
+
+    private val continueRow: JPanel? = onContinue?.let { action ->
+        JPanel(HorizontalLayout(JBUI.scale(6))).apply {
+            isOpaque = false
+            isVisible = false
+            add(FlatButton("Weiter", AllIcons.Actions.Execute, "Lauf mit „Weiter“ fortsetzen", surface = 0, filled = true) { action() })
+        }
+    }
+
     init {
         isOpaque = false
         border = JBUI.Borders.empty(0, 2)
@@ -114,9 +132,28 @@ class NoticeView(text: String, isError: Boolean) : JPanel(BorderLayout(JBUI.scal
             verticalAlignment = JBLabel.TOP
             border = JBUI.Borders.emptyTop(JBUI.scale(1))
         }, BorderLayout.WEST)
-        add(WrappingHtmlPane().apply {
+        val textPane = WrappingHtmlPane().apply {
             setHtml(MarkdownHtml.plain(text).replace("<body>", "<body style=\"color: ${com.intellij.ui.ColorUtil.toHtmlColor(if (isError) ChatTheme.error else ChatTheme.muted)}\">"))
-        }, BorderLayout.CENTER)
+        }
+        if (continueRow == null) {
+            add(textPane, BorderLayout.CENTER)
+        } else {
+            add(JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER))).apply {
+                isOpaque = false
+                add(textPane)
+                add(continueRow)
+            }, BorderLayout.CENTER)
+        }
+    }
+
+    /** Blendet „Weiter“ ein bzw. aus (nur wenn die Notice einen Weiter-Hinweis trägt). */
+    fun setContinueAvailable(available: Boolean) {
+        val row = continueRow ?: return
+        if (row.isVisible == available) return
+        row.isVisible = available
+        revalidate()
+        repaint()
+        (parent as? JComponent)?.revalidate()
     }
 }
 
@@ -140,8 +177,8 @@ class CompactionView(project: Project, text: String, compaction: Compaction) : J
                 add(chevron)
                 add(JBLabel(AllIcons.Actions.Collapseall))
             }, BorderLayout.WEST)
-            add(JBLabel(text).apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }, BorderLayout.CENTER)
-            add(JBLabel(compaction.model.orEmpty()).apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }, BorderLayout.EAST)
+            add(plainLabel(text).apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }, BorderLayout.CENTER)
+            add(plainLabel(compaction.model.orEmpty()).apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }, BorderLayout.EAST)
         }
         header.toolTipText = "Ältere Nachrichten werden ab hier nur noch als Zusammenfassung an das Modell gesendet."
         header.onClick(onHover = { header.fill = if (it) ChatTheme.surface(1) else null; header.repaint() }) { toggle() }
@@ -267,7 +304,8 @@ class ToolCallView(
         iconTextGap = JBUI.scale(6)
         text = "<html><nobr>${esc(call.name)}&nbsp;&nbsp;<span style=\"color:${hex(ChatTheme.muted)}\">${esc(description.take(140))}</span></nobr></html>"
     }
-    private val status = JBLabel("…").apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }
+    /** Zusammenfassung des Tool-Ergebnisses – nie als HTML interpretieren. */
+    private val status = plainLabel("…").apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }
     private val details = JBTextArea().apply {
         isEditable = false
         lineWrap = true

@@ -98,9 +98,40 @@ Netzwerk: Der Client nutzt die Proxy- und Zertifikatseinstellungen der IDE
 - **Deny-Liste** (gitignore-Syntax, global + pro Projekt), z. B. `.env`, `*.pem`, `*.key`, `secrets/`.
   Gesperrte Dateien sind für das Modell weder lesbar noch in Suchergebnissen sichtbar; im Commit-Diff
   erscheint nur der Dateiname.
-- **Schreibsperre** (z. B. `.git/`, `.idea/`, `vendor/`, `node_modules/`).
-- Fest eingebaute, nicht abschaltbare Muster (`ManagedPolicy` in `AssistantSettings.kt`).
+- **Schreibsperre** (z. B. `vendor/`, `node_modules/`). Fest eingebaut und nicht aufhebbar:
+  `.git/`, `.idea/`, `.run/`, `*.run.xml`, `.oo-assistant/` sowie die konfigurierte Regeldatei –
+  damit kann der Agent weder File Watcher, Startup-Tasks oder Run-Konfigurationen anlegen
+  (die IDE würde sonst Prozesse starten) noch sich dauerhafte Anweisungen in die Regeln schreiben.
+- Deny-/Schreibsperr-Ebenen (fest eingebaut, global, Projekt) werden getrennt ausgewertet:
+  `!muster` hebt nur Muster derselben Ebene auf – ein Repository kann globale Sperren nicht aushebeln.
+- Regeldatei und `AGENTS.md` werden durch die Sandbox gelesen; `AGENTS.md` ist standardmäßig aus
+  (nur für vertrauenswürdige Repositories aktivieren).
+- Modellantworten werden ohne Roh-HTML und ohne Bilder gerendert (kein Nachladen externer
+  Ressourcen); externe Links öffnen erst nach Bestätigung.
 - Schreibende Tools nur im Code-Modus; destruktive Aktionen mit Bestätigungsdialog.
+
+### Minimal-invasiver Betrieb
+
+Das Plugin selbst startet keine Prozesse, nutzt kein JCEF, keine nativen Bibliotheken und keine
+Registry. Folgende Funktionen können aber **über die IDE** indirekt Prozesse auslösen – je nach
+Projektkonfiguration:
+
+| Funktion | Möglicher Prozess |
+|---|---|
+| `get_problems` | externe Annotatoren der IDE (z. B. PHP_CodeSniffer, PHPStan, PHP CS Fixer), falls im Projekt aktiviert |
+| `reformat_code` | externe Formatter, falls als Code-Style-Werkzeug konfiguriert |
+| Speichern geänderter Dateien | vorhandene File Watcher des Projekts |
+| VCS-Tools, Commit-Nachricht | `git.exe` über das Git-Plugin der IDE |
+| Klick auf externen Link | Standardbrowser (nach Bestätigung) |
+
+Wer das ausschließen muss, deaktiviert die betreffenden Inspektionen/File Watcher im Projekt.
+
+### Gespeicherte Daten
+
+- Chatverläufe liegen im Klartext unter `<IDE-System-Verzeichnis>/oo-assistant/<Projekt-Hash>/chats`
+  (unter Windows typischerweise `%LOCALAPPDATA%\JetBrains\<Produkt>\oo-assistant\…`) und werden nach
+  der eingestellten Aufbewahrungsdauer (Standard 90 Tage) gelöscht.
+- Der API-Key liegt im IDE-PasswordSafe (Windows: Credential Manager bzw. KeePass, je nach IDE-Einstellung).
 
 ## Entwicklung
 

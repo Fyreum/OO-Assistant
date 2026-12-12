@@ -13,7 +13,6 @@ import oo.assistant.tools.ToolResult
 import oo.assistant.tools.ToolSupport
 import oo.assistant.tools.optString
 import oo.assistant.tools.schema
-import java.nio.file.Path
 
 /** VCS-Tools (nur verfügbar, wenn das VCS-Modul der IDE aktiv ist). */
 class VcsToolsProvider : AgentToolProvider {
@@ -30,15 +29,19 @@ class VcsStatusTool : AgentTool {
     override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
         val manager = ChangeListManager.getInstance(ctx.project)
         val policy = ctx.sandbox.policy()
+        // Nur Dateien im Projekt, die gelesen werden dürfen (inkl. Root- und Symlink-Prüfung);
+        // Dateien weiterer VCS-Roots außerhalb des Projekts werden komplett weggelassen.
+        fun allowedRel(path: String): String? {
+            val nio = DiffCollector.toNioPath(path) ?: return null
+            return if (policy.isReadAllowed(nio)) policy.relative(nio) else null
+        }
         val lines = manager.allChanges.mapNotNull { change ->
             val path = (change.afterRevision ?: change.beforeRevision)?.file?.path ?: return@mapNotNull null
-            val rel = policy.relative(Path.of(path))
-            if (!policy.isReadAllowedRelative(rel)) return@mapNotNull null
+            val rel = allowedRel(path) ?: return@mapNotNull null
             "${change.type.name.lowercase()}\t$rel"
         }.sorted()
         val unversioned = manager.unversionedFilesPaths.mapNotNull { fp ->
-            val rel = policy.relative(Path.of(fp.path))
-            if (policy.isReadAllowedRelative(rel)) "unversioned\t$rel" else null
+            allowedRel(fp.path)?.let { "unversioned\t$it" }
         }.sorted().take(100)
         if (lines.isEmpty() && unversioned.isEmpty()) return@withContext ToolResult("Keine lokalen Änderungen.", summary = "sauber")
         ToolResult((lines + unversioned).joinToString("\n"), summary = "${lines.size + unversioned.size} Dateien")
@@ -54,13 +57,13 @@ class VcsDiffTool : AgentTool {
 
     override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
         val manager = ChangeListManager.getInstance(ctx.project)
-        val target = args.optString("path")?.let { ctx.sandbox.policy().relative(ctx.sandbox.policy().resolveForRead(it)) }
+        val policy = ctx.sandbox.policy()
+        val target = args.optString("path")?.let { policy.relative(policy.resolveForRead(it)) }
         val changes = manager.allChanges.filter { change ->
-            if (target == null) true
-            else {
-                val path = (change.afterRevision ?: change.beforeRevision)?.file?.path
-                path != null && ctx.sandbox.policy().relative(Path.of(path)) == target
-            }
+            // Änderungen außerhalb des Projekts (weitere VCS-Roots) nie an den Agenten geben.
+            val nio = DiffCollector.nioPathOf(change) ?: return@filter false
+            if (!policy.isInsideRoot(nio)) return@filter false
+            target == null || policy.relative(nio) == target
         }
         if (changes.isEmpty()) return@withContext ToolResult("Keine Änderungen${target?.let { " an $it" } ?: ""}.", summary = "keine")
         val text = DiffCollector.collect(ctx.project, changes)

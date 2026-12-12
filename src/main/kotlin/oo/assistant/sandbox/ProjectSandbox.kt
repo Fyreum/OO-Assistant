@@ -9,6 +9,7 @@ import oo.assistant.settings.AssistantSettings
 import oo.assistant.settings.ManagedPolicy
 import oo.assistant.settings.ProjectAssistantSettings
 import oo.assistant.settings.toPatternList
+import java.nio.file.InvalidPathException
 import java.nio.file.Path
 
 /**
@@ -18,27 +19,58 @@ import java.nio.file.Path
 @Service(Service.Level.PROJECT)
 class ProjectSandbox(private val project: Project) {
 
+    /** Schlüssel (Einstellungen) und Richtlinie gemeinsam, damit beide immer zusammenpassen. */
     @Volatile
-    private var cachedKey: String? = null
-
-    @Volatile
-    private var cachedPolicy: PathPolicy? = null
+    private var cached: Pair<String, PathPolicy>? = null
 
     fun policy(): PathPolicy {
         val base = project.basePath ?: throw AccessDeniedException("Projekt hat keinen Basisordner.")
         val app = AssistantSettings.get()
         val proj = ProjectAssistantSettings.get(project)
-        val key = listOf(base, app.denyPatterns, app.writeDenyPatterns, proj.denyPatterns, proj.writeDenyPatterns).joinToString("\u0000")
-        cachedPolicy?.let { if (cachedKey == key) return it }
-        // Managed zuerst, damit Nutzer-Negationen (!) sie nicht aufheben können: Managed wird separat ans Ende gestellt.
-        val userDeny = app.denyPatterns.orEmpty().toPatternList() + proj.denyPatterns.orEmpty().toPatternList()
-        val deny = GlobRules(userDeny + ManagedPolicy.DENY_PATTERNS)
-        val userWriteDeny = app.writeDenyPatterns.orEmpty().toPatternList() + proj.writeDenyPatterns.orEmpty().toPatternList()
-        val writeDeny = GlobRules(userWriteDeny + ManagedPolicy.WRITE_DENY_PATTERNS)
-        val policy = PathPolicy(Path.of(base), deny, writeDeny)
-        cachedPolicy = policy
-        cachedKey = key
+        val key = listOf(
+            base, app.denyPatterns, app.writeDenyPatterns, proj.denyPatterns, proj.writeDenyPatterns,
+            proj.rulesPath, proj.readAgentsMd.toString(),
+        ).joinToString("\u0000")
+        cached?.let { (cachedKey, cachedPolicy) -> if (cachedKey == key) return cachedPolicy }
+        val policy = buildPolicy(base, forUserRulesFile = false)
+        cached = key to policy
         return policy
+    }
+
+    /**
+     * Nur für die vom Nutzer ausgelöste Aktion „Regeldatei öffnen/anlegen“: wie [resolveForWrite], aber
+     * der Schreibschutz für Regeldateien (`.oo-assistant/`, konfigurierte Regeldatei) gilt hier nicht –
+     * er richtet sich gegen den Agenten. Alle übrigen Sperren (Deny-List, `.git/`, `.idea/` …) bleiben.
+     */
+    fun resolveRulesFileForUser(input: String): Path {
+        val base = project.basePath ?: throw AccessDeniedException("Projekt hat keinen Basisordner.")
+        return buildPolicy(base, forUserRulesFile = true).resolveForWrite(input)
+    }
+
+    private fun buildPolicy(base: String, forUserRulesFile: Boolean): PathPolicy {
+        val app = AssistantSettings.get()
+        val proj = ProjectAssistantSettings.get(project)
+        // Ebenen getrennt auswerten (firmenweit, global, Projekt): gesperrt, sobald eine Ebene sperrt.
+        // Ein `!` wirkt nur innerhalb der eigenen Ebene – die über das Repository teilbaren
+        // Projekt-Muster können so weder globale noch firmenweite Sperren aufheben.
+        val deny = GlobRules.layered(
+            ManagedPolicy.DENY_PATTERNS,
+            app.denyPatterns.orEmpty().toPatternList(),
+            proj.denyPatterns.orEmpty().toPatternList(),
+        )
+        val managedWriteDeny = if (forUserRulesFile) {
+            ManagedPolicy.WRITE_DENY_PATTERNS - ManagedPolicy.RULES_WRITE_DENY_PATTERNS.toSet()
+        } else {
+            ManagedPolicy.WRITE_DENY_PATTERNS
+        }
+        val rulesWriteDeny = if (forUserRulesFile) emptyList() else rulesFilePatterns(Path.of(base), proj.rulesPath, proj.readAgentsMd)
+        val writeDeny = GlobRules.layered(
+            managedWriteDeny,
+            rulesWriteDeny,
+            app.writeDenyPatterns.orEmpty().toPatternList(),
+            proj.writeDenyPatterns.orEmpty().toPatternList(),
+        )
+        return PathPolicy(Path.of(base), deny, writeDeny)
     }
 
     fun relativePath(file: VirtualFile): String = policy().relative(file.toNioPathOrNull() ?: Path.of(file.path))
@@ -60,8 +92,45 @@ class ProjectSandbox(private val project: Project) {
 
     fun resolveForWrite(input: String): Path = policy().resolveForWrite(input)
 
+    /**
+     * Normalisiert [rel] relativ zum Projekt-Root – ohne Deny-Prüfung, nur für vom Nutzer ausgelöste
+     * Aktionen (z. B. Review: Änderung verwerfen). null, wenn der Pfad ungültig ist, außerhalb des
+     * Projektordners liegt oder der Root selbst ist.
+     */
+    fun projectPath(rel: String): Path? {
+        val base = project.basePath ?: return null
+        val input = rel.trim()
+        if (input.isEmpty() || input.startsWith("\\\\") || input.startsWith("//")) return null
+        return try {
+            val root = Path.of(base).toAbsolutePath().normalize()
+            val p = Path.of(input)
+            val candidate = (if (p.isAbsolute) p else root.resolve(p)).toAbsolutePath().normalize()
+            candidate.takeIf { it.startsWith(root) && it != root }
+        } catch (_: InvalidPathException) {
+            null
+        }
+    }
+
     companion object {
         fun get(project: Project): ProjectSandbox = project.service()
+
+        /**
+         * Die eingelesenen Regeldateien (konfigurierte Regeldatei, ggf. AGENTS.md) sind für den Agenten
+         * immer schreibgeschützt – sonst könnte er sich eine dauerhafte Prompt-Injection anlegen.
+         */
+        internal fun rulesFilePatterns(base: Path, rulesPath: String?, readAgentsMd: Boolean): List<String> = buildList {
+            if (readAgentsMd) add("/AGENTS.md")
+            val raw = rulesPath?.trim().orEmpty()
+            if (raw.isEmpty()) return@buildList
+            try {
+                val root = base.toAbsolutePath().normalize()
+                val p = Path.of(raw)
+                val abs = (if (p.isAbsolute) p else root.resolve(p)).toAbsolutePath().normalize()
+                if (abs.startsWith(root) && abs != root) add("/" + root.relativize(abs).toString().replace('\\', '/'))
+            } catch (_: InvalidPathException) {
+                // Ungültiger Pfad wird ohnehin nicht eingelesen.
+            }
+        }
     }
 }
 

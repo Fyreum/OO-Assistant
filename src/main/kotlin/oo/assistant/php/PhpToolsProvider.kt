@@ -26,7 +26,12 @@ class PhpToolsProvider : AgentToolProvider {
 private fun findClasses(project: Project, name: String): Collection<PhpClass> {
     val index = PhpIndex.getInstance(project)
     val fqn = if (name.contains('\\')) "\\" + name.trimStart('\\') else null
-    return if (fqn != null) index.getAnyByFQN(fqn) else index.getClassesByName(name) + index.getInterfacesByFQN(name)
+    // getAnyByFQN umfasst Klassen, Interfaces und Traits; per Kurzname alle drei Indizes abfragen.
+    return if (fqn != null) {
+        index.getAnyByFQN(fqn)
+    } else {
+        index.getClassesByName(name) + index.getInterfacesByName(name) + index.getTraitsByName(name)
+    }
 }
 
 private fun location(ctx: ToolContext, element: PsiElement): String {

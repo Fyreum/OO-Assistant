@@ -2,13 +2,21 @@ package oo.assistant.tools.read
 
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.application.smartReadAction
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.vfs.VirtualFile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import oo.assistant.sandbox.GlobRules
 import oo.assistant.sandbox.ToolInputException
 import oo.assistant.tools.AgentTool
+import oo.assistant.tools.DeadlineCharSequence
+import oo.assistant.tools.RegexTimeoutException
 import oo.assistant.tools.ToolAccess
 import oo.assistant.tools.ToolContext
 import oo.assistant.tools.ToolResult
@@ -159,27 +167,79 @@ class SearchInFileTool : AgentTool {
         val query = args.reqString("query")
         val regex = buildRegex(query, args.optBool("regex") == true, args.optBool("case_sensitive") == true)
         val context = (args.optInt("context") ?: 2).coerceIn(0, 10)
-        return readAction {
-            val doc = ToolSupport.document(file)
-            val total = ToolSupport.lineCount(doc)
-            val hits = (1..total).filter { regex.containsMatchIn(ToolSupport.lineText(doc, it)) }
-            if (hits.isEmpty()) return@readAction ToolResult("Keine Treffer für '$query' in ${ctx.sandbox.relativePath(file)}.", summary = "0 Treffer")
-            val sb = StringBuilder("${hits.size} Treffer in ${ctx.sandbox.relativePath(file)} ($total Zeilen):\n")
-            var lastPrinted = 0
-            for (hit in hits.take(MAX_HITS)) {
-                val from = max(hit - context, lastPrinted + 1)
-                val to = min(total, hit + context)
-                if (from > lastPrinted + 1 && lastPrinted > 0) sb.append("--\n")
-                if (from <= to) sb.append(ToolSupport.numbered(doc, from, to))
-                lastPrinted = max(lastPrinted, to)
+        // Unter der Read-Action nur einen unveränderlichen Schnappschuss holen: Das Matching einer
+        // (womöglich katastrophalen) Regex darf keine Write-Actions blockieren.
+        val (rel, snapshot) = readAction {
+            ctx.sandbox.relativePath(file) to TextSnapshot.of(ToolSupport.document(file))
+        }
+        val hits = try {
+            withContext(Dispatchers.Default) { findHits(snapshot, regex, coroutineContext.job) }
+        } catch (_: RegexTimeoutException) {
+            return ToolResult.error(REGEX_TOO_EXPENSIVE)
+        } catch (_: StackOverflowError) {
+            return ToolResult.error(REGEX_TOO_EXPENSIVE)
+        }
+        val total = snapshot.lineCount
+        if (hits.isEmpty()) return ToolResult("Keine Treffer für '$query' in $rel.", summary = "0 Treffer")
+        val sb = StringBuilder("${hits.size} Treffer in $rel ($total Zeilen):\n")
+        var lastPrinted = 0
+        for (hit in hits.take(MAX_HITS)) {
+            val from = max(hit - context, lastPrinted + 1)
+            val to = min(total, hit + context)
+            if (from > lastPrinted + 1 && lastPrinted > 0) sb.append("--\n")
+            if (from <= to) snapshot.appendNumbered(sb, from, to)
+            lastPrinted = max(lastPrinted, to)
+        }
+        if (hits.size > MAX_HITS) sb.append("… ${hits.size - MAX_HITS} weitere Treffer\n")
+        return ToolResult(ToolSupport.truncate(sb.toString(), ctx.settings.maxToolResultChars), summary = "${hits.size} Treffer")
+    }
+
+    /** Zeilenweises Matching mit Zeitbudget; prüft Abbruch zwischen den Zeilen und während des Matchings. */
+    private fun findHits(snapshot: TextSnapshot, regex: Regex, job: Job): List<Int> {
+        val guarded = DeadlineCharSequence(snapshot.text, DeadlineCharSequence.deadlineAfterMillis(REGEX_BUDGET_MS)) {
+            job.ensureActive()
+            ProgressManager.checkCanceled()
+        }
+        val hits = ArrayList<Int>()
+        for (line in 1..snapshot.lineCount) {
+            guarded.check()
+            if (regex.containsMatchIn(guarded.subSequence(snapshot.start(line), snapshot.end(line)))) hits += line
+        }
+        return hits
+    }
+
+    /** Unveränderlicher Text + Zeilengrenzen eines Documents (in einer Read-Action erzeugt). */
+    private class TextSnapshot(val text: CharSequence, private val starts: IntArray, private val ends: IntArray) {
+        val lineCount: Int get() = starts.size
+
+        fun start(line1: Int): Int = starts[line1 - 1]
+
+        fun end(line1: Int): Int = ends[line1 - 1]
+
+        /** Gleiches Format wie [ToolSupport.numbered]. */
+        fun appendNumbered(sb: StringBuilder, from: Int, to: Int) {
+            for (line in from..min(to, lineCount)) {
+                if (line < 1) continue
+                sb.append(line).append('\t').append(text, start(line), end(line)).append('\n')
             }
-            if (hits.size > MAX_HITS) sb.append("… ${hits.size - MAX_HITS} weitere Treffer\n")
-            ToolResult(ToolSupport.truncate(sb.toString(), ctx.settings.maxToolResultChars), summary = "${hits.size} Treffer")
+        }
+
+        companion object {
+            fun of(doc: Document): TextSnapshot {
+                val count = ToolSupport.lineCount(doc)
+                return TextSnapshot(
+                    doc.immutableCharSequence,
+                    IntArray(count) { doc.getLineStartOffset(it) },
+                    IntArray(count) { doc.getLineEndOffset(it) },
+                )
+            }
         }
     }
 
     companion object {
         private const val MAX_HITS = 60
+        private const val REGEX_BUDGET_MS = 3_000L
+        private const val REGEX_TOO_EXPENSIVE = "Regulärer Ausdruck zu aufwendig – vereinfachen oder enger fassen."
     }
 }
 
@@ -303,7 +363,11 @@ class FindFilesTool : AgentTool {
     }
 }
 
+/** Obergrenze für Suchbegriffe/reguläre Ausdrücke des Modells. */
+internal const val MAX_QUERY_LENGTH = 1000
+
 internal fun buildRegex(query: String, isRegex: Boolean, caseSensitive: Boolean): Regex {
+    if (query.length > MAX_QUERY_LENGTH) throw ToolInputException("Suchbegriff zu lang (${query.length} Zeichen, max. $MAX_QUERY_LENGTH).")
     val options = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
     return try {
         if (isRegex) Regex(query, options) else Regex(Regex.escape(query), options)

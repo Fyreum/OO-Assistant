@@ -5,15 +5,13 @@ import com.intellij.codeInsight.daemon.impl.MainPassesRunner
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.readAction
+import com.intellij.openapi.application.smartReadAction
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.progress.util.ProgressIndicatorBase
-import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.project.DumbService
 import com.intellij.psi.PsiDocumentManager
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import oo.assistant.tools.AgentTool
@@ -48,22 +46,15 @@ class GetProblemsTool : AgentTool {
 
     override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult {
         val file = ctx.sandbox.findForRead(args.reqString("path"))
-        readAction { ToolSupport.ensureTextFile(file) }
-        DumbService.getInstance(ctx.project).waitForSmartMode()
+        // Wartet abbrechbar auf den Smart Mode (statt des blockierenden DumbService.waitForSmartMode()).
+        smartReadAction(ctx.project) { ToolSupport.ensureTextFile(file) }
         val minSeverity = if (args.optBool("include_weak_warnings") == true) HighlightSeverity.WEAK_WARNING else HighlightSeverity.WARNING
         withContext(Dispatchers.EDT) { PsiDocumentManager.getInstance(ctx.project).commitAllDocuments() }
 
-        val infos: Map<Document, List<HighlightInfo>> = withContext(Dispatchers.IO) {
-            // MainPassesRunner verlangt einen ProgressIndicatorEx (EmptyProgressIndicator genügt nicht).
-            val indicator = ProgressIndicatorBase()
-            val handle = coroutineContext.job.invokeOnCompletion { indicator.cancel() }
-            try {
-                ProgressManager.getInstance().runProcess<Map<Document, List<HighlightInfo>>>({
-                    MainPassesRunner(ctx.project, "OO-Assistant: Analyse", null).runMainPasses(listOf(file), minSeverity)
-                }, indicator)
-            } finally {
-                handle.dispose()
-            }
+        // MainPassesRunner verlangt einen ProgressIndicatorEx (EmptyProgressIndicator genügt nicht).
+        // Stopp-Button: runWithIndicator cancelt den Indikator sofort, die Analyse bricht dadurch ab.
+        val infos: Map<Document, List<HighlightInfo>> = ToolSupport.runWithIndicator(ProgressIndicatorBase()) {
+            MainPassesRunner(ctx.project, "OO-Assistant: Analyse", null).runMainPasses(listOf(file), minSeverity)
         }
         val from = args.optInt("start_line") ?: 1
         val to = args.optInt("end_line") ?: Int.MAX_VALUE

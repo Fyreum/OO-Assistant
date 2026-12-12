@@ -16,7 +16,10 @@ import kotlinx.serialization.json.jsonObject
  */
 class StreamAccumulator {
     private val content = StringBuilder()
-    private val toolCalls = sortedMapOf<Int, PartialToolCall>()
+    /** In Ankunftsreihenfolge; mehrere Einträge mit gleichem `index` sind möglich (s. [acceptChunk]). */
+    private val toolCalls = mutableListOf<PartialToolCall>()
+    /** Jüngster Tool-Call je `index` – Folge-Chunks ohne `id` gehören zu ihm. */
+    private val latestByIndex = HashMap<Int, PartialToolCall>()
     private var finishReason: String? = null
     private var usage: Usage? = null
     private val thinking = mutableListOf<PartialThinking>()
@@ -25,7 +28,14 @@ class StreamAccumulator {
 
     private class PartialThinking(val type: String, val text: StringBuilder = StringBuilder(), var signature: String? = null, var data: String? = null)
 
-    private class PartialToolCall(var id: String = "", var name: String = "", val arguments: StringBuilder = StringBuilder())
+    private class PartialToolCall(
+        val index: Int,
+        /** Für die Ersatz-ID, falls der Provider keine liefert (erster Call je index: `call_<index>`). */
+        val ordinal: Int,
+        var id: String = "",
+        var name: String = "",
+        val arguments: StringBuilder = StringBuilder(),
+    )
 
     /**
      * Verarbeitet eine Zeile des SSE-Streams.
@@ -59,10 +69,19 @@ class StreamAccumulator {
         (delta["tool_calls"] as? JsonArray)?.forEachIndexed { pos, el ->
             val tc = el as? JsonObject ?: return@forEachIndexed
             val index = (tc["index"] as? JsonPrimitive)?.intOrNull ?: pos
-            val partial = toolCalls.getOrPut(index) { PartialToolCall() }
-            tc.str("id")?.takeIf { it.isNotEmpty() }?.let { partial.id = it }
+            val id = tc.str("id")?.takeIf { it.isNotEmpty() }
+            // Manche Provider (z. B. Gemini über LiteLLM) senden parallele Calls alle mit index 0:
+            // eine neue, abweichende id nach bereits bekanntem Namen beginnt dann einen neuen Call.
+            val existing = latestByIndex[index]?.takeUnless { p ->
+                id != null && p.id.isNotEmpty() && id != p.id && p.name.isNotEmpty()
+            }
+            val partial = existing ?: PartialToolCall(index, ordinal = toolCalls.count { it.index == index }).also {
+                toolCalls += it
+                latestByIndex[index] = it
+            }
+            if (id != null) partial.id = id
             (tc["function"] as? JsonObject)?.let { fn ->
-                fn.str("name")?.takeIf { it.isNotEmpty() }?.let { partial.name += it }
+                fn.str("name")?.takeIf { it.isNotEmpty() }?.let { partial.name = mergeName(partial.name, it) }
                 fn.str("arguments")?.let { partial.arguments.append(it) }
             }
         }
@@ -73,6 +92,17 @@ class StreamAccumulator {
             return text
         }
         return null
+    }
+
+    /**
+     * Funktionsnamen kommen je nach Provider fragmentiert, kumulativ oder in jedem Chunk vollständig.
+     * Leer → setzen; identisch → ignorieren; Erweiterung des Bisherigen → ersetzen; sonst anhängen.
+     */
+    private fun mergeName(current: String, incoming: String): String = when {
+        current.isEmpty() -> incoming
+        incoming == current -> current
+        incoming.startsWith(current) -> incoming
+        else -> current + incoming
     }
 
     /**
@@ -96,9 +126,14 @@ class StreamAccumulator {
 
     fun result(): CompletionResult = CompletionResult(
         content = content.toString(),
-        toolCalls = toolCalls.entries.mapNotNull { (index, p) ->
+        // Stabil nach index sortiert: gleiche index-Werte behalten ihre Ankunftsreihenfolge
+        toolCalls = toolCalls.sortedBy { it.index }.mapNotNull { p ->
             if (p.name.isBlank()) null
-            else ToolCall(id = p.id.ifBlank { "call_$index" }, name = p.name, arguments = p.arguments.toString().ifBlank { "{}" })
+            else ToolCall(
+                id = p.id.ifBlank { if (p.ordinal == 0) "call_${p.index}" else "call_${p.index}_${p.ordinal}" },
+                name = p.name,
+                arguments = p.arguments.toString().ifBlank { "{}" },
+            )
         },
         finishReason = finishReason,
         usage = usage,

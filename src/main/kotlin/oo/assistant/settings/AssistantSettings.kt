@@ -40,7 +40,6 @@ class AssistantSettingsState : BaseState() {
     var commitLanguage by string("Deutsch")
     var commitConvention by string("Conventional Commits (type(scope): subject), Betreffzeile max. 72 Zeichen, danach optional Stichpunkte")
     var historyRetentionDays by property(90)
-    var debugLogging by property(false)
     var chatFontSize by property(14)
     var codeFontSize by property(13)
 
@@ -87,7 +86,16 @@ object ManagedPolicy {
     val DENY_PATTERNS: List<String> = listOf(
         ".env", "*.pem", "*.key", "*.kdbx", ".git-credentials",
     )
-    val WRITE_DENY_PATTERNS: List<String> = listOf(".git/")
+    /**
+     * Schreibschutz, der auch nicht über die Nutzer-/Projekt-Muster aufgehoben werden kann:
+     * - `.git/`: Hooks und Konfiguration würden von Git ausgeführt bzw. ausgewertet.
+     * - `.idea/`, `.run/`, `*.run.xml`: File Watcher (watcherTasks.xml), Startup-Tasks und
+     *   Run-Konfigurationen – darüber könnte der Agent die IDE indirekt Prozesse starten lassen.
+     * - `.oo-assistant/`: Regeldatei; Schreibzugriff wäre eine dauerhafte Prompt-Injection für
+     *   alle künftigen Chats.
+     */
+    val RULES_WRITE_DENY_PATTERNS: List<String> = listOf(".oo-assistant/")
+    val WRITE_DENY_PATTERNS: List<String> = listOf(".git/", ".idea/", ".run/", "*.run.xml") + RULES_WRITE_DENY_PATTERNS
 }
 
 fun String.toPatternList(): List<String> =

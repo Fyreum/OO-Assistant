@@ -75,6 +75,8 @@ class RenameSymbolTool : AgentTool {
             snapshots += rel to FileWrites.readText(vf)
         }
         snapshots.forEach { (rel, content) -> ctx.changes.beforeChange(rel, content, ctx.runId, ctx.conversationId) }
+        // Relative Pfade vor dem Umbenennen merken: Die Refaktorierung kann Dateien mit umbenennen (PHP-Klasse → Datei).
+        val pathsBefore = files.associateWith { ctx.sandbox.relativePath(it) }
 
         val conflicts = mutableListOf<String>()
         withContext(Dispatchers.EDT) {
@@ -98,10 +100,28 @@ class RenameSymbolTool : AgentTool {
         if (conflicts.isNotEmpty()) {
             return ToolResult.error("Umbenennen wegen Konflikten abgebrochen:\n" + conflicts.take(10).joinToString("\n") { "- $it" })
         }
-        return ToolResult(
-            "OK: '$symbol' → '$newName' umbenannt (${files.size} Datei(en) betroffen): " +
-                files.take(20).joinToString { ctx.sandbox.relativePath(it) },
-            summary = "${files.size} Datei(en)",
-        )
+        // Von der Refaktorierung umbenannte/verschobene Dateien: neuen Pfad als "existierte vorher nicht" erfassen. Das Review zeigt
+        // dann alt = gelöscht, neu = hinzugefügt; Verwerfen stellt die alte Datei wieder her und löscht die neue.
+        val renamedFiles = mutableListOf<String>()
+        val warnings = mutableListOf<String>()
+        for ((vf, oldRel) in pathsBefore) {
+            if (!vf.isValid) continue
+            val newRel = ctx.sandbox.relativePath(vf)
+            if (newRel == oldRel) continue
+            ctx.changes.beforeChange(newRel, null, ctx.runId, ctx.conversationId)
+            renamedFiles += "$oldRel → $newRel"
+            try {
+                ctx.sandbox.resolveForWrite(newRel)
+            } catch (e: AccessDeniedException) {
+                warnings += "WARNUNG: Die umbenannte Datei '$newRel' liegt in einem schreibgeschützten Bereich (${e.message})."
+            }
+        }
+        val text = buildString {
+            append("OK: '$symbol' → '$newName' umbenannt (${files.size} Datei(en) betroffen): ")
+            append(files.take(20).joinToString { ctx.sandbox.relativePath(it) })
+            if (renamedFiles.isNotEmpty()) append("\nUmbenannte Dateien: ").append(renamedFiles.joinToString())
+            warnings.forEach { append('\n').append(it) }
+        }
+        return ToolResult(text, summary = "${files.size} Datei(en)")
     }
 }

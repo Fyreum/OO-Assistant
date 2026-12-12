@@ -1,10 +1,21 @@
 package oo.assistant.ui
 
 import com.intellij.openapi.util.text.StringUtil
+import org.intellij.markdown.IElementType
+import org.intellij.markdown.MarkdownElementTypes
+import org.intellij.markdown.MarkdownTokenTypes
+import org.intellij.markdown.ast.ASTNode
+import org.intellij.markdown.ast.getParentOfType
+import org.intellij.markdown.ast.getTextInNode
 import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
+import org.intellij.markdown.html.GeneratingProvider
 import org.intellij.markdown.html.HtmlGenerator
+import org.intellij.markdown.html.ImageGeneratingProvider
+import org.intellij.markdown.html.LinkGeneratingProvider
 import org.intellij.markdown.parser.CancellationToken
+import org.intellij.markdown.parser.LinkMap
 import org.intellij.markdown.parser.MarkdownParser
+import java.net.URI
 
 /** Zerlegt Markdown in Text- und Code-Segmente (Code wird mit echten IDE-Editoren dargestellt). */
 object MarkdownSegments {
@@ -51,7 +62,7 @@ object MarkdownSegments {
 }
 
 object MarkdownHtml {
-    private val flavour = GFMFlavourDescriptor()
+    private val flavour = SafeGfmFlavour()
     private val fileRef = Regex("<code>([A-Za-z0-9_./\\\\-]+\\.[A-Za-z][A-Za-z0-9]{0,7})(?::(\\d+)(?:[-–]\\d+)?)?</code>")
 
     /** Vollständiges HTML mit Chat-Stylesheet. */
@@ -68,7 +79,8 @@ object MarkdownHtml {
             val line = m.groupValues[2]
             "<a href=\"oo-file:$path${if (line.isNotEmpty()) ":$line" else ""}\">${m.value}</a>"
         }
-        return swingFriendly(html)
+        // Erst Swing-Anpassungen (Task-Checkboxen sind <input>), dann alles Gefährliche entfernen
+        return HtmlSanitizer.sanitize(swingFriendly(html))
     }
 
     /**
@@ -87,4 +99,138 @@ object MarkdownHtml {
 
     fun plain(text: String): String =
         ChatTheme.document("<p>" + StringUtil.escapeXmlEntities(text.trim()).replace("\n", "<br>") + "</p>")
+}
+
+/**
+ * GFM ohne aktive Inhalte: Roh-HTML aus dem Markdown wird als Text angezeigt (bis auf wenige
+ * attributlose Formatierungs-Tags), Bilder werden zu normalen Links. Swing würde `<img src>` (auch
+ * `file://host/share` → SMB) beim Anzeigen selbst nachladen und `<object classid>` instanziieren –
+ * eine Prompt-Injection könnte so ohne Klick Daten über eine Bild-URL abfließen lassen.
+ */
+private class SafeGfmFlavour : GFMFlavourDescriptor() {
+    override fun createHtmlGeneratingProviders(linkMap: LinkMap, baseURI: URI?): Map<IElementType, GeneratingProvider> =
+        super.createHtmlGeneratingProviders(linkMap, baseURI) + mapOf<IElementType, GeneratingProvider>(
+            MarkdownElementTypes.HTML_BLOCK to EscapedHtmlBlockProvider,
+            MarkdownTokenTypes.HTML_BLOCK_CONTENT to EscapedHtmlTagProvider,
+            MarkdownTokenTypes.HTML_TAG to EscapedHtmlTagProvider,
+            MarkdownElementTypes.IMAGE to ImageAsLinkProvider(linkMap, baseURI),
+        )
+}
+
+/** HTML-Block (z. B. `<div>…</div>`, `<form>`): als Text in einem Absatz, Zeilenumbrüche bleiben erhalten. */
+private object EscapedHtmlBlockProvider : GeneratingProvider {
+    override fun processNode(visitor: HtmlGenerator.HtmlGeneratingVisitor, text: String, node: ASTNode) {
+        val lines = mutableListOf<String>()
+        val line = StringBuilder()
+        for (child in node.children) {
+            when (child.type) {
+                MarkdownTokenTypes.HTML_BLOCK_CONTENT -> line.append(child.getTextInNode(text))
+                MarkdownTokenTypes.EOL -> {
+                    lines += line.toString()
+                    line.setLength(0)
+                }
+                // Einrückung und Zitat-Marker („> “) nicht ausgeben
+                else -> {}
+            }
+        }
+        lines += line.toString()
+        val body = lines.dropLastWhile { it.isBlank() }.joinToString("<br>") { HtmlSanitizer.escape(it) }
+        if (body.isNotEmpty()) visitor.consumeHtml("<p>$body</p>")
+    }
+}
+
+/** Inline-HTML-Tag: nur attributlose Formatierung (`<br>`, `<b>` …) bleibt erhalten, alles andere wird Text. */
+private object EscapedHtmlTagProvider : GeneratingProvider {
+    private val SAFE_INLINE = Regex("<(/?)(br|b|i|em|strong|code|kbd|sub|sup|s|u)\\s*/?>", RegexOption.IGNORE_CASE)
+
+    override fun processNode(visitor: HtmlGenerator.HtmlGeneratingVisitor, text: String, node: ASTNode) {
+        val tag = node.getTextInNode(text).toString()
+        val safe = SAFE_INLINE.matchEntire(tag)
+        visitor.consumeHtml(if (safe != null) "<${safe.groupValues[1]}${safe.groupValues[2].lowercase()}>" else HtmlSanitizer.escape(tag))
+    }
+}
+
+/** `![alt](url)` → Link „Bild: alt“ auf die URL (innerhalb eines Links nur der Text), nie `<img>`. */
+private class ImageAsLinkProvider(linkMap: LinkMap, baseURI: URI?) : ImageGeneratingProvider(linkMap, baseURI) {
+    override fun renderLink(visitor: HtmlGenerator.HtmlGeneratingVisitor, text: String, node: ASTNode, info: LinkGeneratingProvider.RenderInfo) {
+        val alt = info.label.getTextInNode(text).toString().removePrefix("[").removeSuffix("]").trim()
+        val label = if (alt.isEmpty()) "Bild" else "Bild: " + HtmlSanitizer.escape(alt)
+        val insideLink = node.getParentOfType(
+            MarkdownElementTypes.INLINE_LINK, MarkdownElementTypes.FULL_REFERENCE_LINK, MarkdownElementTypes.SHORT_REFERENCE_LINK,
+        ) != null
+        if (insideLink) {
+            visitor.consumeHtml(label)
+        } else {
+            // Ziel ist vom Generator bereits HTML-maskiert; Anführungszeichen sicherheitshalber erneut
+            visitor.consumeHtml("<a href=\"${info.destination.toString().replace("\"", "&quot;")}\">$label</a>")
+        }
+    }
+}
+
+/**
+ * Zweite Verteidigungslinie für generiertes HTML: entfernt Tags, die Swing nachladen oder ausführen lässt,
+ * `style`-, Ereignis- und Quell-Attribute sowie Links mit anderen Schemata als http(s), `oo-file:` oder relativ.
+ */
+internal object HtmlSanitizer {
+    private val FORBIDDEN_TAG = Regex(
+        "<\\s*/?\\s*(img|object|applet|embed|iframe|frame|frameset|form|input|button|select|option|textarea|link|meta|base|style|script|param|isindex|map|area)\\b[^>]*>",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TAG = Regex("<([a-zA-Z][a-zA-Z0-9]*)(\\s[^>]*)?>")
+    private val ATTRIBUTE = Regex("([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s\"'>]+))?")
+    private val DROPPED_ATTRIBUTES = setOf("style", "src", "lowsrc", "dynsrc", "background", "classid", "codebase", "code", "data", "archive", "action", "formaction", "usemap")
+    private val SCHEME = Regex("^([a-z][a-z0-9+.-]*):(.*)$", RegexOption.DOT_MATCHES_ALL)
+    private val KNOWN_SCHEMES = setOf("javascript", "vbscript", "data", "file", "jar", "mailto", "ftp", "smb", "ldap", "jrt")
+    private val LINE_SUFFIX = Regex("^\\d+(?:[-–]\\d+)?$")
+    private val NUMERIC_ENTITY = Regex("&#(x[0-9a-fA-F]+|[0-9]+);?")
+
+    fun escape(text: String): String = text
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+
+    fun sanitize(html: String): String {
+        val withoutForbidden = FORBIDDEN_TAG.replace(html, "")
+        return TAG.replace(withoutForbidden) { m ->
+            val name = m.groupValues[1]
+            val attributes = m.groupValues[2]
+            if (attributes.isBlank()) return@replace "<$name>"
+            val kept = StringBuilder()
+            for (a in ATTRIBUTE.findAll(attributes)) {
+                val attr = a.groupValues[1].lowercase()
+                val value = a.groupValues[2]
+                val keep = when {
+                    attr in DROPPED_ATTRIBUTES || attr.startsWith("on") -> false
+                    attr == "href" -> name.equals("a", ignoreCase = true) && isSafeHref(value.trim('"', '\''))
+                    else -> true
+                }
+                if (keep) kept.append(' ').append(a.value)
+            }
+            "<$name$kept>"
+        }
+    }
+
+    /** Erlaubt http(s), `oo-file:` und relative Pfade (auch `pfad/Datei.php:12`); keine Anker, keine UNC-Pfade. */
+    fun isSafeHref(rawValue: String): Boolean {
+        val value = decodeEntities(rawValue).filter { !it.isWhitespace() && !it.isISOControl() }.lowercase()
+        if (value.isEmpty() || value.startsWith("#")) return false
+        if (value.startsWith("http://") || value.startsWith("https://") || value.startsWith("oo-file:")) return true
+        if (value.startsWith("//") || value.startsWith("\\\\") || value.startsWith("/\\") || value.startsWith("\\/")) return false
+        val scheme = SCHEME.find(value) ?: return true
+        // „Datei.php:12“ ist kein Schema, sondern eine Zeilenangabe
+        return scheme.groupValues[1] !in KNOWN_SCHEMES && LINE_SUFFIX.matches(scheme.groupValues[2])
+    }
+
+    private fun decodeEntities(value: String): String = NUMERIC_ENTITY.replace(value) { m ->
+        val code = m.groupValues[1]
+        val cp = if (code.startsWith("x") || code.startsWith("X")) code.substring(1).toIntOrNull(16) else code.toIntOrNull()
+        if (cp != null && Character.isValidCodePoint(cp)) String(Character.toChars(cp)) else ""
+    }
+        .replace("&colon;", ":", ignoreCase = true)
+        .replace("&tab;", "", ignoreCase = true)
+        .replace("&newline;", "", ignoreCase = true)
+        .replace("&sol;", "/", ignoreCase = true)
+        .replace("&bsol;", "\\", ignoreCase = true)
+        .replace("&amp;", "&", ignoreCase = true)
 }

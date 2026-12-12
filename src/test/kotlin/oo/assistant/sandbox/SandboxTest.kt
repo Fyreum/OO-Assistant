@@ -1,10 +1,12 @@
 package oo.assistant.sandbox
 
 import oo.assistant.settings.AssistantSettingsState
+import oo.assistant.settings.ManagedPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Assume
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -55,6 +57,55 @@ class GlobRulesTest {
     fun `normal files are allowed`() {
         assertFalse(defaults.matches("src/Controller/InvoiceController.php"))
         assertFalse(defaults.matches("composer.json"))
+    }
+
+    @Test
+    fun `project negation does not lift app level patterns`() {
+        val rules = GlobRules.layered(
+            ManagedPolicy.DENY_PATTERNS,
+            AssistantSettingsState.DEFAULT_DENY_PATTERNS,
+            listOf("!.env.local", "!*.pem", "!secrets/", "!.env", "build/"),
+        )
+        assertTrue(rules.matches("app/.env.local"))
+        assertTrue(rules.matches("certs/server.pem"))
+        assertTrue(rules.matches("config/secrets/db.php"))
+        assertTrue(rules.matches(".env"))
+        // Projekt-Muster selbst wirken weiterhin.
+        assertTrue(rules.matches("build/out.js"))
+    }
+
+    @Test
+    fun `negation still works within its own layer`() {
+        val rules = GlobRules.layered(
+            ManagedPolicy.DENY_PATTERNS,
+            AssistantSettingsState.DEFAULT_DENY_PATTERNS,
+            listOf("docs/", "!docs/public/"),
+        )
+        assertFalse(rules.matches(".env.example"))
+        assertFalse(rules.matches("docker/.env.dist"))
+        assertTrue(rules.matches("docker/.env.prod"))
+        assertTrue(rules.matches("docs/internal.md"))
+        assertFalse(rules.matches("docs/public/index.md"))
+    }
+
+    @Test
+    fun `single layer constructor keeps last match wins semantics`() {
+        val rules = GlobRules(listOf("*.log", "!keep.log", "keep.log"))
+        assertTrue(rules.matches("a/keep.log"))
+        assertTrue(GlobRules.layered().isEmpty)
+        assertFalse(GlobRules.layered(emptyList(), listOf("# Kommentar")).matches("x"))
+    }
+
+    @Test
+    fun `managed write deny protects ide config and rules`() {
+        val rules = GlobRules.layered(ManagedPolicy.WRITE_DENY_PATTERNS, listOf("!.idea/", "!.run/", "!.oo-assistant/", "!*.run.xml"))
+        assertTrue(rules.matches(".idea/workspace.xml"))
+        assertTrue(rules.matches(".idea/watcherTasks.xml"))
+        assertTrue(rules.matches(".run/x.run.xml"))
+        assertTrue(rules.matches("tools/deploy.run.xml"))
+        assertTrue(rules.matches(".oo-assistant/rules.md"))
+        assertTrue(rules.matches(".git/hooks/pre-commit"))
+        assertFalse(rules.matches("src/A.php"))
     }
 }
 
@@ -146,5 +197,83 @@ class PathPolicyTest {
             return // Unter Windows ohne Entwicklermodus keine Symlinks – Test überspringen
         }
         assertDenied { p.resolveForRead("src/link/file.txt") }
+    }
+
+    @Test
+    fun `managed write deny applies through path policy`() {
+        val root = tmp.root.toPath()
+        val p = PathPolicy(
+            root,
+            GlobRules(emptyList()),
+            GlobRules.layered(ManagedPolicy.WRITE_DENY_PATTERNS, AssistantSettingsState.DEFAULT_WRITE_DENY_PATTERNS, listOf("!.idea/")),
+        )
+        assertDenied { p.resolveForWrite(".idea/workspace.xml") }
+        assertDenied { p.resolveForWrite(".run/x.run.xml") }
+        assertDenied { p.resolveForWrite(".oo-assistant/rules.md") }
+        // Lesen bleibt erlaubt.
+        p.resolveForRead(".oo-assistant/rules.md")
+        p.resolveForWrite("src/New.php")
+    }
+
+    @Test
+    fun `configured rules files are write protected`() {
+        val root = tmp.root.toPath()
+        assertEquals(listOf("/AGENTS.md", "/docs/ai-rules.md"), ProjectSandbox.rulesFilePatterns(root, "docs/ai-rules.md", true))
+        assertEquals(listOf("/docs/ai-rules.md"), ProjectSandbox.rulesFilePatterns(root, root.resolve("docs/ai-rules.md").toString(), false))
+        assertEquals(emptyList<String>(), ProjectSandbox.rulesFilePatterns(root, "../../.ssh/id_rsa", false))
+        assertEquals(emptyList<String>(), ProjectSandbox.rulesFilePatterns(root, "  ", false))
+        val p = PathPolicy(root, GlobRules(emptyList()), GlobRules.layered(ProjectSandbox.rulesFilePatterns(root, "docs/ai-rules.md", true)))
+        assertDenied { p.resolveForWrite("docs/ai-rules.md") }
+        assertDenied { p.resolveForWrite("AGENTS.md") }
+        p.resolveForWrite("docs/other.md")
+        p.resolveForWrite("sub/AGENTS.md")
+    }
+
+    @Test
+    fun `isReadAllowed checks root and deny list`() {
+        val root = tmp.root.toPath()
+        val p = policy()
+        assertTrue(p.isReadAllowed(root.resolve("src/A.php")))
+        assertTrue(p.isReadAllowed(root.resolve("src/DoesNotExist.php")))
+        assertTrue(p.isReadAllowed(root.resolve("new/dir/DoesNotExist.php")))
+        assertFalse(p.isReadAllowed(root.resolve(".env")))
+        assertFalse(p.isReadAllowed(root.resolve("../outside.txt")))
+        assertFalse(p.isReadAllowed(tmp.root.parentFile.toPath().resolve("x.txt")))
+        assertTrue(p.isInsideRoot(root.resolve("src/A.php")))
+        assertFalse(p.isInsideRoot(root.resolve("../outside.txt")))
+    }
+
+    @Test
+    fun `isReadAllowed rejects symlinks pointing outside`() {
+        val root = tmp.root.toPath()
+        val p = policy()
+        val outside = Files.createTempDirectory("oo-outside")
+        val outsideFile = Files.writeString(outside.resolve("secret.txt"), "geheim")
+        try {
+            Files.createSymbolicLink(root.resolve("src/linkdir"), outside)
+            Files.createSymbolicLink(root.resolve("src/linkfile.txt"), outsideFile)
+        } catch (e: Exception) {
+            Assume.assumeNoException("Symlinks können hier nicht angelegt werden (Windows ohne Entwicklermodus?)", e)
+        }
+        // Datei hinter einem Ordner-Symlink (realer Elternordner liegt außerhalb).
+        assertFalse(p.isReadAllowed(root.resolve("src/linkdir/secret.txt")))
+        // Ordner-Symlink selbst.
+        assertFalse(p.isReadAllowed(root.resolve("src/linkdir"), isDirectory = true))
+        // Datei-Symlink.
+        assertFalse(p.isReadAllowed(root.resolve("src/linkfile.txt")))
+        // Normale Dateien bleiben erlaubt.
+        assertTrue(p.isReadAllowed(root.resolve("src/A.php")))
+    }
+
+    @Test
+    fun `isReadAllowed checks deny list against symlink target inside root`() {
+        val root = tmp.root.toPath()
+        val p = policy()
+        try {
+            Files.createSymbolicLink(root.resolve("src/alias.txt"), root.resolve(".env"))
+        } catch (e: Exception) {
+            Assume.assumeNoException("Symlinks können hier nicht angelegt werden (Windows ohne Entwicklermodus?)", e)
+        }
+        assertFalse(p.isReadAllowed(root.resolve("src/alias.txt")))
     }
 }

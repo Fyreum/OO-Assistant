@@ -125,6 +125,23 @@ class ToolsIntegrationTest : HeavyPlatformTestCase() {
         assertTrue(result.text, result.text.contains("1 Treffer"))
     }
 
+    fun testSearchInFileCatastrophicRegexReturnsErrorInsteadOfHanging() = runBlocking {
+        write("src/redos.txt", "a".repeat(40) + "!\n")
+        val start = System.nanoTime()
+        val result = SearchInFileTool().execute(ctx(), args("path" to "src/redos.txt", "query" to "((a+)+)+b", "regex" to true))
+        val elapsedMs = (System.nanoTime() - start) / 1_000_000
+        assertTrue(result.text, result.isError)
+        assertTrue(result.text, result.text.contains("zu aufwendig"))
+        assertTrue("Abbruch zu spät: $elapsedMs ms", elapsedMs < 15_000)
+
+        // Zu lange Suchbegriffe werden abgelehnt
+        try {
+            SearchInFileTool().execute(ctx(), args("path" to "src/small.txt", "query" to "x".repeat(1001)))
+            fail("Überlanger Suchbegriff muss abgelehnt werden")
+        } catch (_: oo.assistant.sandbox.ToolInputException) {
+        }
+    }
+
     fun testDenyListBlocksReadAndSearch() = runBlocking {
         try {
             ReadFileTool().execute(ctx(), args("path" to ".env"))
@@ -177,6 +194,8 @@ class ToolsIntegrationTest : HeavyPlatformTestCase() {
 
     fun testIndexBasedTools() = runBlocking {
         write("src/Broken.php", "<?php\nclass Broken {\n  public function x() { return \$undefinedVar }\n}\n")
+        write("src/Payable.php", "<?php\n\nnamespace App;\n\ninterface Payable\n{\n    public function pay(): void;\n}\n")
+        write("src/Loggable.php", "<?php\n\nnamespace App;\n\ntrait Loggable\n{\n    public function log(): void {}\n}\n")
         com.intellij.openapi.project.DumbService.getInstance(project).waitForSmartMode()
 
         val text = oo.assistant.tools.read.SearchTextTool().execute(ctx(), args("query" to "return 77;", "file_mask" to "*.php"))
@@ -187,6 +206,12 @@ class ToolsIntegrationTest : HeavyPlatformTestCase() {
 
         val info = oo.assistant.php.PhpClassInfoTool().execute(ctx(), args("name" to "App\\Invoice"))
         assertTrue(info.text, info.text.contains("method120"))
+
+        // Interfaces und Traits auch per Kurzname
+        val iface = oo.assistant.php.PhpClassInfoTool().execute(ctx(), args("name" to "Payable"))
+        assertTrue(iface.text, iface.text.contains("interface \\App\\Payable"))
+        val trait = oo.assistant.php.PhpClassInfoTool().execute(ctx(), args("name" to "Loggable"))
+        assertTrue(trait.text, trait.text.contains("trait \\App\\Loggable"))
 
         val problems = oo.assistant.tools.read.GetProblemsTool().execute(ctx(), args("path" to "src/Broken.php"))
         assertFalse(problems.text, problems.isError)

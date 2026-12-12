@@ -16,9 +16,6 @@ import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.usageView.UsageInfo
 import com.intellij.util.Processor
 import com.intellij.util.indexing.FindSymbolParameters
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.job
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import oo.assistant.sandbox.ToolInputException
 import oo.assistant.tools.AgentTool
@@ -84,24 +81,18 @@ class SearchTextTool : AgentTool {
         data class Hit(val file: VirtualFile, val offset: Int)
         val hits = mutableListOf<Hit>()
         val total = AtomicInteger()
-        withContext(Dispatchers.IO) {
-            val indicator = EmptyProgressIndicator()
-            val handle = coroutineContext.job.invokeOnCompletion { indicator.cancel() }
-            try {
-                val presentation = FindInProjectUtil.setupProcessPresentation(false, FindInProjectUtil.setupViewPresentation(false, model))
-                ProgressManager.getInstance().runProcess({
-                    FindInProjectUtil.findUsages(model, ctx.project, indicator, presentation, emptySet(), Processor<UsageInfo> { usage ->
-                        val file = usage.virtualFile
-                        if (file != null && ctx.sandbox.isReadAllowed(file)) {
-                            val n = total.incrementAndGet()
-                            if (n <= limit) synchronized(hits) { hits += Hit(file, usage.navigationOffset) }
-                            n < limit * 3
-                        } else true
-                    })
-                }, indicator)
-            } finally {
-                handle.dispose()
-            }
+        // Stopp-Button: runWithIndicator cancelt den Indikator sofort, die Suche bricht dadurch ab.
+        val indicator = EmptyProgressIndicator()
+        ToolSupport.runWithIndicator(indicator) {
+            val presentation = FindInProjectUtil.setupProcessPresentation(false, FindInProjectUtil.setupViewPresentation(false, model))
+            FindInProjectUtil.findUsages(model, ctx.project, indicator, presentation, emptySet(), Processor<UsageInfo> { usage ->
+                val file = usage.virtualFile
+                if (file != null && ctx.sandbox.isReadAllowed(file)) {
+                    val n = total.incrementAndGet()
+                    if (n <= limit) synchronized(hits) { hits += Hit(file, usage.navigationOffset) }
+                    n < limit * 3
+                } else true
+            })
         }
         if (hits.isEmpty()) return ToolResult("Keine Treffer für '$query'.", summary = "0 Treffer")
         return readAction {

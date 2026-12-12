@@ -56,6 +56,8 @@ data class ChatMessage(
     val compaction: Compaction? = null,
     /** Nur ASSISTANT: Thinking-Blöcke (Anthropic), werden in Tool-Schleifen unverändert zurückgeschickt. */
     val thinkingBlocks: List<ThinkingBlock> = emptyList(),
+    /** Nur NOTICE: Lauf wurde unterbrochen (Schrittlimit, abgeschnittene Antwort) – UI bietet „Weiter“ an. */
+    val continueHint: Boolean = false,
 ) {
     val sentToModel: Boolean get() = role != Role.NOTICE
 }

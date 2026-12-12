@@ -13,38 +13,87 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import oo.assistant.llm.StreamAccumulator
+import oo.assistant.sandbox.AccessDeniedException
 import oo.assistant.sandbox.ProjectSandbox
 import oo.assistant.settings.ProjectAssistantSettings
+import java.nio.file.Files
 import java.nio.file.Path
 
 /** Projektregeln aus Markdown (Standard: .oo-assistant/rules.md, optional AGENTS.md). */
 object RulesLoader {
     const val MAX_CHARS = 30_000
 
-    data class Rules(val text: String, val sources: List<String>, val truncated: Boolean) {
+    /** Größere Dateien werden nicht als Regeln eingelesen. */
+    const val MAX_FILE_BYTES = 256 * 1024
+
+    data class Rules(
+        val text: String,
+        val sources: List<String>,
+        val truncated: Boolean,
+        /** Übersprungene Kandidaten (gesperrt, außerhalb des Projekts, zu groß, kein Text …). */
+        val warnings: List<String> = emptyList(),
+    ) {
         val hash: Int get() = text.hashCode()
     }
 
+    /**
+     * Liest die Regeldateien. Der Pfad stammt aus der teilbaren .idea/oo-assistant.xml und ist daher
+     * nicht vertrauenswürdig: Jeder Kandidat läuft durch die Sandbox (nur innerhalb des Projekts,
+     * Deny-List, Symlinks). Wirft nie – Probleme landen in [Rules.warnings].
+     */
     suspend fun load(project: Project): Rules {
-        val base = project.basePath ?: return Rules("", emptyList(), false)
+        if (project.basePath == null) return Rules("", emptyList(), false)
         val settings = ProjectAssistantSettings.get(project)
         val candidates = buildList {
-            settings.rulesPath?.takeIf { it.isNotBlank() }?.let { add(it) }
+            settings.rulesPath?.takeIf { it.isNotBlank() }?.let { add(it.trim()) }
             if (settings.readAgentsMd) add("AGENTS.md")
         }.distinct()
         val parts = mutableListOf<String>()
         val sources = mutableListOf<String>()
+        val warnings = mutableListOf<String>()
+        val seen = HashSet<Path>()
+        val policy = try {
+            ProjectSandbox.get(project).policy()
+        } catch (e: AccessDeniedException) {
+            return Rules("", emptyList(), false, listOf("Projektregeln nicht geladen: ${e.message}"))
+        }
         for (rel in candidates) {
-            val file = withContext(Dispatchers.IO) { LocalFileSystem.getInstance().refreshAndFindFileByNioFile(Path.of(base).resolve(rel)) } ?: continue
-            if (file.isDirectory) continue
+            val path = try {
+                policy.resolveForRead(rel)
+            } catch (e: AccessDeniedException) {
+                warnings += "Regeldatei '$rel' übersprungen: ${e.message}"
+                continue
+            } catch (e: Exception) {
+                warnings += "Regeldatei '$rel' übersprungen: ungültiger Pfad (${e.message ?: e.javaClass.simpleName})"
+                continue
+            }
+            if (!seen.add(path)) continue
+            val shown = policy.relative(path).ifEmpty { rel }
+            val file = withContext(Dispatchers.IO) {
+                if (!Files.exists(path)) return@withContext null
+                if (!Files.isRegularFile(path)) {
+                    warnings += "Regeldatei '$shown' übersprungen: keine reguläre Datei."
+                    return@withContext null
+                }
+                LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
+            } ?: continue
+            if (file.isDirectory || !file.isValid) continue
+            if (file.length > MAX_FILE_BYTES) {
+                warnings += "Regeldatei '$shown' übersprungen: größer als ${MAX_FILE_BYTES / 1024} KB."
+                continue
+            }
             val text = readAction { readText(file) }?.trim() ?: continue
+            if (text.contains('\u0000')) {
+                warnings += "Regeldatei '$shown' übersprungen: keine Textdatei."
+                continue
+            }
             if (text.isEmpty()) continue
-            parts += "## Quelle: $rel\n$text"
-            sources += rel
+            parts += "## Quelle: $shown\n$text"
+            sources += shown
         }
         val joined = parts.joinToString("\n\n")
         val truncated = joined.length > MAX_CHARS
-        return Rules(if (truncated) joined.take(MAX_CHARS) + "\n… [Regeln gekürzt]" else joined, sources, truncated)
+        return Rules(if (truncated) joined.take(MAX_CHARS) + "\n… [Regeln gekürzt]" else joined, sources, truncated, warnings)
     }
 
     private fun readText(file: VirtualFile): String? = try {

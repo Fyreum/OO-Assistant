@@ -10,7 +10,8 @@ import com.intellij.openapi.project.Project
 
 class ProjectAssistantSettingsState : BaseState() {
     var rulesPath by string(".oo-assistant/rules.md")
-    var readAgentsMd by property(true)
+    /** Standard aus: fremde Repositories sollen den Agenten nicht per AGENTS.md steuern können. */
+    var readAgentsMd by property(false)
     var denyPatterns by string("")
     var writeDenyPatterns by string("")
 }

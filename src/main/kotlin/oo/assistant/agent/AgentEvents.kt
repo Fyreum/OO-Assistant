@@ -1,6 +1,7 @@
 package oo.assistant.agent
 
 import oo.assistant.chat.ChatMessage
+import oo.assistant.chat.ChatMode
 import oo.assistant.chat.PendingQuestion
 import oo.assistant.llm.ToolCall
 import oo.assistant.llm.Usage
@@ -22,4 +23,6 @@ sealed interface AgentEvent {
     data class QuestionAsked(val question: PendingQuestion) : AgentEvent
     /** Rückfrage beantwortet, übersprungen oder abgebrochen. */
     data class QuestionClosed(val id: String) : AgentEvent
+    /** Modus des aktuellen Chats wurde geändert (z. B. durch „Auswahl erklären“). */
+    data class ModeChanged(val mode: ChatMode) : AgentEvent
 }

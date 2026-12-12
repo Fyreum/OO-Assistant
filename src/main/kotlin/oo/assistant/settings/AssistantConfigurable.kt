@@ -88,7 +88,14 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
                         .comment("Bezogen auf das Kontextfenster abzüglich Antwort-Reserve.")
                 }.enabledIf(autoCompactBox.selected)
                 row("Große Datei ab (Zeilen):") { intTextField(50..10_000).bindIntText(s::largeFileLineThreshold) }
-                row("Lesefenster (Zeilen):") { intTextField(20..2_000).bindIntText(s::readWindowLines) }
+                row("Lesefenster (Zeilen):") {
+                    intTextField(20..2_000).bindIntText(s::readWindowLines)
+                        .comment("Standardanzahl Zeilen pro Lesezugriff; wird auf „Max. Lesefenster“ begrenzt.")
+                }
+                row("Max. Lesefenster (Zeilen):") {
+                    intTextField(100..2_000).bindIntText(s::maxReadWindowLines)
+                        .comment("Obergrenze, auch wenn das Modell mehr Zeilen anfordert.")
+                }
                 row("Max. Zeichen pro Tool-Ergebnis:") { intTextField(2_000..200_000).bindIntText(s::maxToolResultChars) }
                 row { checkBox("Löschen/Verschieben von Dateien bestätigen").bindSelected(s::confirmDestructiveTools) }
             }
@@ -103,6 +110,11 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
                 row { label("Schreibgeschützte Pfade:") }
                 row {
                     textArea().bindText({ s.writeDenyPatterns.orEmpty() }, { s.writeDenyPatterns = it }).rows(4).align(AlignX.FILL)
+                }
+                row { comment("Immer schreibgeschützt (firmenweit): " + ManagedPolicy.WRITE_DENY_PATTERNS.joinToString(", ")) }
+                row {
+                    comment("! hebt nur Muster derselben Ebene auf: Firmenvorgaben, globale und Projekt-Muster werden getrennt " +
+                        "ausgewertet – gesperrt ist, was eine der Ebenen sperrt.")
                 }
             }
             group("Commit-Messages") {
@@ -152,15 +164,23 @@ class ProjectAssistantConfigurable(private val project: Project) : BoundConfigur
             group("Projektregeln") {
                 row("Regeldatei:") {
                     textField().bindText({ s.rulesPath.orEmpty() }, { s.rulesPath = it }).columns(COLUMNS_LARGE)
-                        .comment("Relativ zum Projekt-Root. Wird beim Start jedes Chats eingelesen.")
+                        .comment("Relativ zum Projekt-Root, muss im Projekt liegen und darf nicht gesperrt sein. " +
+                            "Wird beim Start jedes Chats eingelesen. Der Agent kann die Regeldatei und .oo-assistant/ nicht beschreiben.")
                 }
-                row { checkBox("Zusätzlich AGENTS.md einlesen").bindSelected(s::readAgentsMd) }
+                row {
+                    checkBox("Zusätzlich AGENTS.md einlesen (nur bei vertrauenswürdigen Repositories)").bindSelected(s::readAgentsMd)
+                        .comment("AGENTS.md stammt aus dem Repository und wird als Anweisung an den Agenten übernommen. " +
+                            "Nur für Repositories aktivieren, deren Inhalt Sie vertrauen.")
+                }
             }
             group("Zugriffsschutz (Projekt, zusätzlich zu den globalen Regeln)") {
                 row { label("Gesperrte Pfade:") }
                 row { textArea().bindText({ s.denyPatterns.orEmpty() }, { s.denyPatterns = it }).rows(6).align(AlignX.FILL) }
                 row { label("Schreibgeschützte Pfade:") }
                 row { textArea().bindText({ s.writeDenyPatterns.orEmpty() }, { s.writeDenyPatterns = it }).rows(4).align(AlignX.FILL) }
+                row {
+                    comment("! hebt nur Muster derselben Ebene auf – Projekt-Muster können globale oder firmenweite Sperren nicht aufheben.")
+                }
                 row { comment("Diese Einstellungen liegen in .idea/oo-assistant.xml und können mit dem Team geteilt werden.") }
             }
         }
