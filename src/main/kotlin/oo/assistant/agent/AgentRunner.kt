@@ -82,7 +82,8 @@ class AgentRunner(
         val sandbox = ProjectSandbox.get(project)
         var pendingCalls: List<ToolCall> = emptyList()
         val overhead = ContextManager.overheadTokens(conversation.frozenContext, toolDefinitions)
-        val window = ContextManager.Window(maxInput, settings.maxOutputTokens)
+        val maxOutput = catalog.maxOutputTokens(model)
+        val window = ContextManager.Window(maxInput, maxOutput)
         var compactionFailures = 0
         var overflowRetried = false
 
@@ -114,7 +115,7 @@ class AgentRunner(
                     }
                 }
 
-                val built = builder.build(conversation, model, toolDefinitions, settings.maxOutputTokens, previousBreakpoint, reasoningEffort)
+                val built = builder.build(conversation, model, toolDefinitions, maxOutput, previousBreakpoint, reasoningEffort)
                 host.emit(AgentEvent.StreamStarted)
                 val streamed = StringBuilder()
                 // Gedrosselt: jedes Event kopiert den Gesamttext und landet im EDT – pro Delta wäre das O(n²)
@@ -143,11 +144,21 @@ class AgentRunner(
                 // Endstand nachreichen, falls das letzte Delta in die Drosselung fiel
                 if (streamed.length != emittedLength) host.emit(AgentEvent.StreamDelta(streamed.toString()))
                 previousBreakpoint = built.lastMessageIndex
+                // Am Ausgabelimit abgeschnittene Tool-Calls: nicht ausführen und durch "{}" ersetzen,
+                // damit der Verlauf beim nächsten Request gültiges JSON enthält
+                val outputLimitHit = result.finishReason == "length"
+                val truncatedIds = if (outputLimitHit) {
+                    result.toolCalls.filterNot { isCompleteArguments(it.arguments) }.map { it.id }.toSet()
+                } else {
+                    emptySet()
+                }
+                val toolCalls = result.toolCalls.map { if (it.id in truncatedIds) it.copy(arguments = "{}") else it }
+                if (truncatedIds.isNotEmpty()) LOG.info("Ausgabelimit ($maxOutput) erreicht, ${truncatedIds.size} Tool-Call(s) abgeschnitten")
                 val assistant = ChatMessage(
-                    Role.ASSISTANT, content = result.content, toolCalls = result.toolCalls, runId = runId, mode = mode,
+                    Role.ASSISTANT, content = result.content, toolCalls = toolCalls, runId = runId, mode = mode,
                     thinkingBlocks = result.thinkingBlocks,
                 )
-                pendingCalls = result.toolCalls
+                pendingCalls = toolCalls
                 host.append(assistant)
                 result.usage?.let { usage ->
                     conversation.usage = conversation.usage + usage
@@ -156,14 +167,14 @@ class AgentRunner(
                     host.emit(AgentEvent.UsageUpdated(usage, conversation.lastPromptTokens, maxInput))
                 }
 
-                if (result.toolCalls.isEmpty()) {
-                    if (result.finishReason == "length") {
+                if (toolCalls.isEmpty()) {
+                    if (outputLimitHit) {
                         host.append(ChatMessage(Role.NOTICE, content = "Antwort wurde wegen des Ausgabelimits abgeschnitten. Mit „Weiter“ fortsetzen.", runId = runId, continueHint = true))
                     }
                     break
                 }
 
-                val results = executeToolCalls(result.toolCalls, toolsByName, runId, changes, sandbox)
+                val results = executeToolCalls(toolCalls, toolsByName, runId, changes, sandbox, truncatedIds, maxOutput)
                 for ((call, toolResult) in results) {
                     host.append(ChatMessage(
                         Role.TOOL, content = toolResult.text, toolCallId = call.id, toolName = call.name,
@@ -207,16 +218,26 @@ class AgentRunner(
         runId: Int,
         changes: ChangeTracker,
         sandbox: ProjectSandbox,
+        truncatedIds: Set<String>,
+        maxOutput: Int,
     ): List<Pair<ToolCall, ToolResult>> {
         val baseNumber = conversation.messages.count { it.role == Role.TOOL }
         val numbered = calls.mapIndexed { i, c -> Triple(c, baseNumber + i + 1, tools[c.name]) }
         val results = arrayOfNulls<ToolResult>(calls.size)
         var i = 0
         while (i < numbered.size) {
-            val (_, _, tool) = numbered[i]
-            if (tool != null && tool.access == ToolAccess.READ) {
+            val (call, number, tool) = numbered[i]
+            if (call.id in truncatedIds) {
+                results[i] = finish(call, number, ToolResult.error(
+                    "Nicht ausgeführt: Deine Antwort wurde am Ausgabelimit ($maxOutput Tokens) abgeschnitten, " +
+                        "die Argumente dieses Aufrufs sind unvollständig. Teile die Änderung auf mehrere kleinere Aufrufe auf " +
+                        "(z. B. mehrere edit_file mit kurzen Ausschnitten statt write_file mit der ganzen Datei) und " +
+                        "schreibe weniger Text vor den Tool-Aufrufen.",
+                ))
+                i++
+            } else if (tool != null && tool.access == ToolAccess.READ) {
                 var j = i
-                while (j < numbered.size && numbered[j].third?.access == ToolAccess.READ) j++
+                while (j < numbered.size && numbered[j].third?.access == ToolAccess.READ && numbered[j].first.id !in truncatedIds) j++
                 val batch = (i until j).toList()
                 coroutineScope {
                     batch.map { idx ->
@@ -274,6 +295,10 @@ class AgentRunner(
         }
         return finish(call, number, result)
     }
+
+    /** Vollständig gestreamte Argumente sind ein JSON-Objekt; ein am Limit abgeschnittenes Präfix nie. */
+    private fun isCompleteArguments(arguments: String): Boolean =
+        arguments.isNotBlank() && runCatching { StreamAccumulator.json.parseToJsonElement(arguments) is JsonObject }.getOrDefault(false)
 
     private fun finish(call: ToolCall, number: Int, result: ToolResult): ToolResult {
         val text = "[#$number] " + ToolSupport.truncate(result.text, settings.maxToolResultChars + 2000)

@@ -24,7 +24,8 @@ class AssistantSettingsState : BaseState() {
     var smallModel by string("")
     var maxIterations by property(40)
     var requestTimeoutSeconds by property(300)
-    var maxOutputTokens by property(8192)
+    /** Wird pro Anfrage auf das Maximum des Modells begrenzt; kostet nur, was tatsächlich erzeugt wird. */
+    var maxOutputTokens by property(32_000)
     var defaultContextTokens by property(128_000)
     var maxToolResultChars by property(24_000)
     var largeFileLineThreshold by property(300)

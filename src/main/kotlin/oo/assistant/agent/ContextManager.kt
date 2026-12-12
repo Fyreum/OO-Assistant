@@ -151,7 +151,7 @@ object ContextManager {
     ): Compaction? {
         val settings = AssistantSettings.get()
         val catalog = ModelCatalog.get()
-        val window = Window(catalog.maxInputTokens(chatModel), settings.maxOutputTokens)
+        val window = Window(catalog.maxInputTokens(chatModel), catalog.maxOutputTokens(chatModel))
         val models = listOfNotNull(settings.smallModel?.takeIf { it.isNotBlank() }, chatModel).distinct()
         host.emit(AgentEvent.Status("Kontext wird komprimiert…"))
         return try {

@@ -61,7 +61,10 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
                         .bindItem({ s.smallModel.orEmpty() }, { s.smallModel = it.orEmpty() }).columns(COLUMNS_LARGE)
                         .comment("Für Commit-Messages, Chat-Titel und Kontext-Komprimierung (z. B. ein Haiku-Modell). Leer = aktuelles Chat-Modell.")
                 }
-                row("Max. Ausgabe-Tokens:") { intTextField(256..200_000).bindIntText(s::maxOutputTokens) }
+                row("Max. Ausgabe-Tokens:") {
+                    intTextField(256..200_000).bindIntText(s::maxOutputTokens)
+                        .comment("Wird automatisch auf das Maximum des Modells begrenzt. Enthält bei Reasoning auch die Denk-Tokens.")
+                }
                 row("Kontextgröße (Fallback):") {
                     intTextField(4_000..2_000_000).bindIntText(s::defaultContextTokens)
                         .comment("Wird genutzt, wenn LiteLLM keine Modellinfos liefert.")
