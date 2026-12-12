@@ -36,7 +36,7 @@ dependencies {
             phpstorm(providers.gradleProperty("platformVersion"))
         }
         // Optionale Integrationen (im plugin.xml als optional deklariert)
-        bundledPlugins("com.jetbrains.php", "com.intellij.platform.vcs")
+        bundledPlugins("com.jetbrains.php", "com.intellij.platform.vcs", "Git4Idea")
         testFramework(TestFrameworkType.Platform)
     }
     // kotlinx-serialization, coroutines und org.jetbrains:markdown liefert die Plattform mit.
@@ -64,6 +64,10 @@ intellijPlatform {
 }
 
 tasks {
+    // Anzeigename enthält ein Leerzeichen; ZIP-Name bleibt URL-freundlich (OO-Assistant-<version>.zip).
+    buildPlugin {
+        archiveBaseName.set("OO-Assistant")
+    }
     test {
         useJUnit()
         timeout.set(Duration.ofMinutes(10))

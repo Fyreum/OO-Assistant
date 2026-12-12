@@ -20,7 +20,7 @@ class ReviewDialog(private val project: Project, private val initialPath: String
     val selectedPath: String? get() = if (::panel.isInitialized) panel.selectedPath() else null
 
     init {
-        title = "OO-Assistant – Änderungen"
+        title = "OO Assistant – Änderungen"
         setOKButtonText("Schließen")
         init()
     }

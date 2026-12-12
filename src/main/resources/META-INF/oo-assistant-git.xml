@@ -1,0 +1,7 @@
+<idea-plugin>
+    <actions>
+        <action id="OOAssistant.PrDescription" class="oo.assistant.git.PrDescriptionAction">
+            <add-to-group group-id="Git.MainMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>

@@ -5,6 +5,8 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.util.text.StringUtil
 import oo.assistant.chat.AttachmentRef
+import oo.assistant.chat.SnippetOrigin
+import oo.assistant.chat.SpecialKind
 import javax.swing.Icon
 
 object AssistantIcons {
@@ -13,7 +15,7 @@ object AssistantIcons {
 
 /**
  * Chip für einen Anhang. Markierungen erscheinen wie in anderen IDE-Assistenten als
- * „Auswahl  Datei.kt 53-57“ (Datei-Icon) bzw. „OO-Assistant  Chat-Titel 16-20“ (Plugin-Icon).
+ * „Auswahl  Datei.kt 53-57“ (Datei-Icon) bzw. „OO Assistant  Chat-Titel 16-20“ (Plugin-Icon).
  */
 fun attachmentChip(
     project: Project,
@@ -23,9 +25,49 @@ fun attachmentChip(
     onRemove: (() -> Unit)? = null,
 ): FileChip {
     val chat = ref.chat
+    val special = ref.special
+    val image = ref.image
     return when {
+        // Bilder öffnen immer die Vorschau (weder Datei noch Zeile zum Anspringen)
+        image != null -> FileChip(
+            project, "", "Bild", false, surfaceLevel, { ImagePreview.show(project, image) }, onRemove,
+            suffix = shorten(image.name ?: "${image.width}×${image.height}", 24),
+            tooltip = tooltip(image.label, "Klicken für die Vorschau"),
+            icon = AllIcons.FileTypes.Image,
+        )
+        special != null -> when (special.kind) {
+            SpecialKind.LOCAL_CHANGES -> FileChip(
+                project, "", "Lokale Änderungen", false, surfaceLevel, onClick, onRemove,
+                tooltip = tooltip("Lokale Änderungen", "Nicht committeter Diff der Arbeitskopie – wird beim Senden ermittelt."),
+                icon = AllIcons.Vcs.Changelist,
+            )
+            SpecialKind.RULE -> FileChip(
+                project, "", "Regel", false, surfaceLevel, onClick, onRemove,
+                suffix = shorten(special.name.orEmpty(), 24),
+                tooltip = tooltip("Projektregel „${special.name}“", "Datei: .oo-assistant/rules/${special.name}.md"),
+                icon = AllIcons.FileTypes.Text,
+            )
+        }
+        chat != null && chat.origin == SnippetOrigin.CONSOLE -> FileChip(
+            project, "", "Konsole", false, surfaceLevel, onClick, onRemove,
+            suffix = shorten(chat.title.ifBlank { "Ausgabe" }, 24),
+            tooltip = tooltip("Konsolenausgabe „${chat.title}“ (${chat.text.lines().size} Zeilen)", preview(chat.text.trim().lines().takeLast(8).joinToString("\n"))),
+            icon = AllIcons.Debugger.Console,
+        )
+        chat != null && chat.origin == SnippetOrigin.DIFF -> FileChip(
+            project, "", "Änderungen", false, surfaceLevel, onClick, onRemove,
+            suffix = shorten(chat.title, 32),
+            tooltip = tooltip(chat.title, preview(chat.text)),
+            icon = AllIcons.Vcs.History,
+        )
+        chat != null && chat.origin == SnippetOrigin.CODE_BLOCK -> FileChip(
+            project, "", "Codeblock", false, surfaceLevel, onClick, onRemove,
+            suffix = chat.title.takeIf { it.isNotBlank() && it != "code" },
+            tooltip = tooltip("Codeblock aus einer Antwort", preview(chat.text)),
+            icon = AllIcons.Actions.Diff,
+        )
         chat != null -> FileChip(
-            project, ref.path, "OO-Assistant", false, surfaceLevel, onClick, onRemove,
+            project, ref.path, "OO Assistant", false, surfaceLevel, onClick, onRemove,
             suffix = listOfNotNull(shorten(chat.title.ifBlank { "Chat" }), ref.lineRange).joinToString(" "),
             tooltip = tooltip("Markierung im Chat „${chat.title}“" + (ref.lineRange?.let { ", Zeilen $it" } ?: ""), preview(chat.text)),
             icon = AssistantIcons.Assistant,

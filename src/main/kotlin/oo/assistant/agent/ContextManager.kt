@@ -10,6 +10,7 @@ import kotlinx.serialization.json.put
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.Compaction
 import oo.assistant.chat.Conversation
+import oo.assistant.chat.ImageStore
 import oo.assistant.chat.Role
 import oo.assistant.llm.LiteLlmClient
 import oo.assistant.llm.LlmException
@@ -62,7 +63,8 @@ object ContextManager {
     fun estimateTokens(text: String?): Int = ((text?.length ?: 0) / 3.5).toInt() + 4
 
     fun estimateTokens(messages: List<ChatMessage>): Int = messages.filter { it.sentToModel }.sumOf { m ->
-        estimateTokens(m.content) + m.toolCalls.sumOf { estimateTokens(it.arguments) + 10 }
+        estimateTokens(m.content) + m.toolCalls.sumOf { estimateTokens(it.arguments) + 10 } +
+            m.attachments.sumOf { ref -> ref.image?.let { ImageStore.estimateTokens(it) } ?: 0 }
     }
 
     /** System-Prompt, eingefrorener Projektkontext und Tool-Definitionen. */
@@ -346,7 +348,7 @@ object ContextManager {
                     append("USER").append(m.mode?.let { " (${it.label} mode)" }.orEmpty()).append(": ")
                     append(clip(m.display ?: m.content.orEmpty(), l.user))
                     val attachments = m.attachments.filter { !it.hidden }
-                    if (attachments.isNotEmpty()) append("\n[attached: ").append(attachments.joinToString(", ") { if (it.isChatSnippet) "chat selection" else it.path + (it.lineRange?.let { r -> ":$r" } ?: "") }).append(']')
+                    if (attachments.isNotEmpty()) append("\n[attached: ").append(attachments.joinToString(", ") { it.summaryLabel }).append(']')
                     append("\n\n")
                 }
                 Role.ASSISTANT -> {

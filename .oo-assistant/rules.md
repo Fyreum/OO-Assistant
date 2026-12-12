@@ -1,4 +1,4 @@
-# Projektregeln für OO-Assistant
+# Projektregeln für OO Assistant
 
 Diese Datei wird in jeden Chat dieses Projekts als Regelwerk eingelesen.
 

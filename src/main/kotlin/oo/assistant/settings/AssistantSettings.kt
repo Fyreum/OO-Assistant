@@ -40,7 +40,11 @@ class AssistantSettingsState : BaseState() {
     var confirmDestructiveTools by property(true)
     var commitLanguage by string("Deutsch")
     var commitConvention by string("Conventional Commits (type(scope): subject), Betreffzeile max. 72 Zeichen, danach optional Stichpunkte")
+    /** Commit-Prüfung (Checkbox „Mit OO Assistant prüfen“ im Commit-Fenster) – kostet eine Anfrage pro Commit. */
+    var reviewBeforeCommit by property(false)
     var historyRetentionDays by property(90)
+    /** MCP-Server (JSON-Liste von [oo.assistant.mcp.McpServerConfig]); Header-Werte liegen im Passwortspeicher. */
+    var mcpServersJson by string("")
     var chatFontSize by property(14)
     var codeFontSize by property(13)
 
@@ -75,7 +79,7 @@ fun interface AssistantSettingsListener {
 
     companion object {
         @JvmField
-        val TOPIC = Topic.create("OO-Assistant settings", AssistantSettingsListener::class.java)
+        val TOPIC = Topic.create("OO Assistant settings", AssistantSettingsListener::class.java)
     }
 }
 
@@ -92,11 +96,12 @@ object ManagedPolicy {
      * - `.git/`: Hooks und Konfiguration würden von Git ausgeführt bzw. ausgewertet.
      * - `.idea/`, `.run/`, `*.run.xml`: File Watcher (watcherTasks.xml), Startup-Tasks und
      *   Run-Konfigurationen – darüber könnte der Agent die IDE indirekt Prozesse starten lassen.
-     * - `.oo-assistant/`: Regeldatei; Schreibzugriff wäre eine dauerhafte Prompt-Injection für
+     * - `.oo-assistant/`: Regeln und Prompts; Schreibzugriff wäre eine dauerhafte Prompt-Injection für
      *   alle künftigen Chats.
+     * - `/.aiignore`: Ausschlussliste des Projekts – der Agent darf sich keine Sperren selbst aufheben.
      */
     val RULES_WRITE_DENY_PATTERNS: List<String> = listOf(".oo-assistant/")
-    val WRITE_DENY_PATTERNS: List<String> = listOf(".git/", ".idea/", ".run/", "*.run.xml") + RULES_WRITE_DENY_PATTERNS
+    val WRITE_DENY_PATTERNS: List<String> = listOf(".git/", ".idea/", ".run/", "*.run.xml", "/.aiignore") + RULES_WRITE_DENY_PATTERNS
 }
 
 fun String.toPatternList(): List<String> =

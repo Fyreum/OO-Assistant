@@ -1,4 +1,4 @@
-# OO-Assistant – Umsetzungsplan
+# OO Assistant – Umsetzungsplan
 
 JetBrains-Plugin (primär PhpStorm ≥ 2026.3) als firmeninterner Ersatz für den JetBrains AI Assistant.
 LLM-Zugriff ausschließlich über den internen LiteLLM-Proxy, Agent-Funktionen ausschließlich über IDE-APIs (kein Terminal, keine Shell).
@@ -36,7 +36,7 @@ LLM-Zugriff ausschließlich über den internen LiteLLM-Proxy, Agent-Funktionen a
 ## 3. Gesamtarchitektur
 
 ```
-┌──────────────────────────── Tool Window "OO-Assistant" ────────────────────────────┐
+┌──────────────────────────── Tool Window "OO Assistant" ────────────────────────────┐
 │ Chat-Liste │ Chat-Verlauf (Markdown, Code-Blöcke, Tool-Call-Karten) │ Review-Panel  │
 │            │ Composer: Modus [Ask|Plan|Code] · Modell · Anhänge(@)  │ (Diff)        │
 └──────┬─────────────────────────────┬────────────────────────────────────┬──────────┘
@@ -72,9 +72,10 @@ src/main/kotlin/<firma>/ooassistant/
   changes/    ChangeTracker, RunCheckpoint, ReviewPanel, HunkActions
   chat/       ChatService, Conversation, Message, HistoryStore, Attachments
   rules/      RulesLoader
-  vcs/        GenerateCommitMessageAction, DiffCollector
+  vcs/        GenerateCommitMessageAction, DiffCollector, ReviewChangesAction, CommitReviewCheck, Log-Aktionen
+  git/        (optional, nur mit Git4Idea) PrDescriptionAction
   ui/         ChatToolWindowFactory, compose/…, actions/ (Add to Chat, Explain Selection …)
-  mcp/        (optional) McpClientManager
+  mcp/        McpClient (Streamable HTTP), McpManager, McpToolsProvider, Einstellungen
 src/main/resources/META-INF/plugin.xml, php-features.xml
 ```
 
@@ -85,7 +86,7 @@ src/main/resources/META-INF/plugin.xml, php-features.xml
 ### 4.1 Einstellungen & Credentials
 
 - **PasswordSafe** (`com.intellij.credentialStore`):
-  - `CredentialAttributes(generateServiceName("OO-Assistant", "litellm"))` → `Credentials(user = <URL>, password = <API-Key>)`.
+  - `CredentialAttributes(generateServiceName("OO Assistant", "litellm"))` → `Credentials(user = <URL>, password = <API-Key>)`.
     URL und Key liegen damit gemeinsam im IDE-Passwortspeicher (wie gefordert).
   - Zugriff nie auf dem EDT (PasswordSafe kann blockieren) → im Hintergrund laden und cachen.
   - Funktioniert mit jedem konfigurierten Provider (KeePass/Windows-Credential-Manager). In Phase 0 auf einem GPO-Rechner prüfen.
@@ -208,7 +209,7 @@ user msg → PromptBuilder → LLM (stream) ──text──▶ UI
 
 ### 4.6 Kontext & Anhänge
 
-- **Anhängen:** Drag & Drop aus Projekt-View/Editor-Tab, `@`-Autovervollständigung im Eingabefeld (über Goto-File-Modell, Deny-List-gefiltert), Kontextmenü „Zu OO-Assistant hinzufügen“ (Datei, Ordner, Selektion), Toggle „aktuelle Datei/Selektion mitsenden“.
+- **Anhängen:** Drag & Drop aus Projekt-View/Editor-Tab, `@`-Autovervollständigung im Eingabefeld (über Goto-File-Modell, Deny-List-gefiltert), Kontextmenü „Zu OO Assistant hinzufügen“ (Datei, Ordner, Selektion), Toggle „aktuelle Datei/Selektion mitsenden“.
 - **Nachladbar:** Anhänge werden als Referenz (Pfad + optional Zeilenbereich) **und** als zum Sendezeitpunkt eingefrorener Inhalt in der User-Nachricht gespeichert. Frühere Nachrichten werden nie nachträglich verändert (sonst Cache-Miss, s. 4.12).
   Ändert sich eine angehängte Datei später, hängt das Plugin an die **nächste** Nachricht einen kurzen Hinweis an („`InvoiceService.php` wurde seit dem Anhang geändert, Zeilen 120–180“). Das Modell lädt dann per `read_file`/`read_symbol` nach, oder der User klickt am Chip auf „Aktualisieren“ (neue Version wird als neue Nachricht angehängt).
 - **Große Anhänge** (Schwellwert z. B. 300 Zeilen / 12 k Tokens): statt des Volltexts Outline + ggf. Selektion mit Umgebung. Ordner werden als Struktur angehängt, Inhalte per Tool (s. 4.11).
@@ -220,7 +221,7 @@ user msg → PromptBuilder → LLM (stream) ──text──▶ UI
 **Entscheidung: Änderungen werden direkt auf die echten Dokumente angewendet, mit Checkpoint** (statt virtuellem Overlay).
 Begründung: Nur so sehen PSI, Indizes, Inspections (`get_problems`) und Folge-Suchen während des Laufs den aktuellen Stand – entscheidend für eine gute Agenten-Qualität.
 
-- **Vor dem ersten Write einer Datei pro Run:** Originalinhalt (bzw. „existierte nicht“) im `RunCheckpoint` sichern + `LocalHistory.putSystemLabel(project, "OO-Assistant: vor Lauf #n")` als zusätzliches Sicherheitsnetz.
+- **Vor dem ersten Write einer Datei pro Run:** Originalinhalt (bzw. „existierte nicht“) im `RunCheckpoint` sichern + `LocalHistory.putSystemLabel(project, "OO Assistant: vor Lauf #n")` als zusätzliches Sicherheitsnetz.
 - **Nach dem Run:** Review-Panel im Tool Window:
   - Dateiliste (neu/geändert/gelöscht/verschoben) mit Zähler +/−
   - eingebetteter Diff-Viewer (`DiffManager`/`DiffRequestPanel`, `SimpleDiffRequest` Original ↔ aktuell)
@@ -238,12 +239,16 @@ Begründung: Nur so sehen PSI, Indizes, Inspections (`get_problems`) und Folge-S
 - Große Diffs: pro Datei kürzen, Lock-/generierte Dateien nur als Statistik.
 - Kleines Modell (konfigurierbar), Streaming direkt ins Commit-Message-Feld, Konvention konfigurierbar (Conventional Commits, Sprache DE/EN, Ticket-Präfix aus Branchnamen), Abschnitt „## Commit“ aus der Regeldatei wird berücksichtigt.
 - Hinweis: Die VCS-Integration selbst nutzt das von PhpStorm konfigurierte `git.exe` (wie heute) – das ist keine neue Anforderung des Plugins.
+- **Umgesetzt (Erweiterungen):** *Änderungen prüfen* (Commit-Toolbar/Kontextmenü → Chat, Ask-Modus), optionale
+  Commit-Prüfung als `CommitCheck` (Checkbox, Standard aus; Befunde blockieren nicht, „Im Chat anzeigen“ öffnet einen
+  neuen Chat), *Commits erklären* / *PR-Beschreibung aus Auswahl* im VCS-Log und *PR-Beschreibung erzeugen* im Git-Menü
+  (Drei-Punkte-Diff gegen wählbaren Basis-Branch über das Git-Plugin).
 
 ### 4.9 Projektregeln
 
 - Standardpfad `.oo-assistant/rules.md` (konfigurierbar); optional zusätzlich `AGENTS.md` einlesen (Kompatibilität mit anderen Tools).
 - Wird bei jedem Run frisch gelesen (VFS-Listener invalidiert Cache), in den System-Prompt eingefügt, Größenlimit mit Warnung.
-- Später: mehrere Regeldateien mit Frontmatter `applies_to: "src/Legacy/**"` → nur einbezogen, wenn betroffene Dateien im Kontext sind.
+- **Umgesetzt:** einzelne Regeldateien in `.oo-assistant/rules/` mit Frontmatter `applies_to: "src/Legacy/"` (bzw. `apply: manual`) → nur einbezogen, wenn betroffene Dateien im Kontext sind bzw. der Agent sie per Tool anfasst (angehängt an Nachricht/Tool-Ergebnis, einmal pro Chat – cache-neutral), manuelle Regeln per `#rule:name`.
 - Action „Regeldatei anlegen“ mit Vorlage.
 
 ### 4.10 Chat-Verlauf & Historie pro Projekt
@@ -319,7 +324,7 @@ Provider cachen **Präfixe**: Jede Änderung an einer frühen Stelle des Request
 ## 5. UI-Konzept
 
 ```
-┌ OO-Assistant ───────────────────────────────── [+ Neu] [Verlauf] [⚙] ┐
+┌ OO Assistant ───────────────────────────────── [+ Neu] [Verlauf] [⚙] ┐
 │ ▸ Wie funktioniert die Rechnungsfreigabe?                            │
 │   Die Freigabe läuft über `InvoiceApprovalService` (src/…:42) …      │
 │   ┌ php ─────────────────────────────── [Kopieren] [Einfügen] ┐      │
@@ -337,7 +342,7 @@ Provider cachen **Präfixe**: Jede Änderung an einer frühen Stelle des Request
 
 - Code-Blöcke: Syntax-Highlighting über IDE-Lexer/EditorColorsScheme (konsistentes Theme), Aktionen *Kopieren*, *An Cursor einfügen*, *Als Diff anwenden*.
 - Theme-Unterstützung hell/dunkel automatisch über Jewel/LaF.
-- Zusatz-Actions im Editor-Kontextmenü: *Erklären*, *Refaktorisieren…*, *Tests vorschlagen*, *Zu Chat hinzufügen* (Shortcuts konfigurierbar).
+- Zusatz-Actions im Editor-Kontextmenü: *Erklären*, *Probleme finden*, *Refactoring vorschlagen*, *Dokumentation erzeugen*, *Tests erzeugen*, *Zu Chat hinzufügen* (Shortcuts konfigurierbar) – **umgesetzt**, ebenso `Alt+Enter` „Mit OO Assistant beheben“, Konsolen-Aktion „Ausgabe analysieren“, Slash-Befehle mit Prompt-Bibliothek (`.oo-assistant/prompts/`), `#localChanges`/`#rule:name`, `.aiignore` und „In Datei übernehmen…“ an Codeblöcken (über den Agenten im Code-Modus statt direktem Diff).
 
 ---
 
@@ -382,7 +387,8 @@ Action im Commit-Dialog, DiffCollector mit Deny-Filter und Kürzung, kleines Mod
 Plugin Verifier (263 + EAP) in CI, Tests (s. u.), Pilotgruppe, Custom Plugin Repository, Doku für Nutzer + Admins (vmoptions/`idea.plugin.hosts` zur Vorkonfiguration des Repos).
 
 ### Phase 8 – Erweiterungen (optional)
-`run_tests` über Run-Configurations, MCP-Client (HTTP), PHP-spezifische Tools, Inline-Code-Completion (`InlineCompletionProvider`), Editor-Quick-Actions, scoped Rules.
+`run_tests` über Run-Configurations, PHP-spezifische Tools, Inline-Code-Completion (`InlineCompletionProvider`; fraglich, da in LiteLLM nur OpenAI-, Gemini- und Anthropic-Modelle ohne FIM-Endpunkt verfügbar sind). Erledigt: Editor-Quick-Actions, scoped Rules, Inline-Bearbeitung im Editor (`Strg+\`, eine Anfrage ohne Tools, Ergebnis direkt im Dokument und im Review), Bildanhänge (`image_url`, nur an Modelle mit `supports_vision` ≠ false), Commit-Prüfung, Commits erklären, PR-Beschreibungen, MCP-Client (nur Streamable HTTP, eigener schlanker Client statt SDK: initialize/tools/list/tools/call, Sitzung, SSE; TLS/Proxy über die IDE).
+Bewusst **nicht** geplant: KI-Namensvorschläge beim Umbenennen, KI-gestützte Merge-Konfliktlösung, Datenbank-/SQL-Kontext.
 
 **MVP-Schnitt:** Phase 0–4 (Ask + Code mit Review) ersetzt bereits die Kernnutzung des AI Assistant; Plan-Modus und Commit-Messages folgen direkt.
 

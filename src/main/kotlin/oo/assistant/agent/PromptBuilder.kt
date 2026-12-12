@@ -11,6 +11,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.Conversation
+import oo.assistant.chat.ImageRef
 import oo.assistant.chat.Role
 import oo.assistant.settings.CacheMode
 
@@ -26,6 +27,11 @@ class PromptBuilder(
     private val longTtl: Boolean,
     /** Thinking-Blöcke früherer Antworten mitsenden (nur Anthropic-Modelle verstehen sie). */
     private val sendThinking: Boolean = false,
+    /**
+     * Liefert angehängte Bilder als `data:`-URL; `null` = Bilder nicht senden (Modell ohne Bildunterstützung) –
+     * die Nachricht erhält dann einen festen Hinweis statt der Bilder.
+     */
+    private val images: ((ImageRef) -> String?)? = null,
 ) {
     data class Built(val body: JsonObject, val lastMessageIndex: Int)
 
@@ -132,7 +138,12 @@ class PromptBuilder(
         when (msg.role) {
             Role.USER -> {
                 put("role", "user")
-                put("content", content(msg.content.orEmpty(), breakpoint))
+                val attached = msg.attachments.mapNotNull { it.image }
+                if (attached.isEmpty()) {
+                    put("content", content(msg.content.orEmpty(), breakpoint))
+                } else {
+                    put("content", withImages(msg.content.orEmpty(), attached, breakpoint))
+                }
             }
             Role.ASSISTANT -> {
                 put("role", "assistant")
@@ -168,6 +179,31 @@ class PromptBuilder(
             }
             Role.NOTICE -> error("NOTICE wird nicht gesendet")
         }
+    }
+
+    /**
+     * Bilder vor dem Text (empfohlene Reihenfolge der Anbieter); der Cache-Breakpoint sitzt auf dem letzten Teil,
+     * damit die Bilder zum gecachten Präfix gehören. Fehlende Bilder ersetzt ein deterministischer Hinweis.
+     */
+    private fun withImages(text: String, attached: List<ImageRef>, breakpoint: Boolean): JsonArray = buildJsonArray {
+        var missing = 0
+        for (image in attached) {
+            val url = images?.invoke(image)
+            if (url == null) {
+                missing++
+                continue
+            }
+            add(buildJsonObject {
+                put("type", "image_url")
+                putJsonObject("image_url") { put("url", url) }
+            })
+        }
+        val note = when {
+            missing == 0 -> ""
+            images == null -> "\n\n[$missing attached image(s) omitted: the current model does not accept images]"
+            else -> "\n\n[$missing attached image(s) no longer available]"
+        }
+        add(textBlock(text + note, cache = breakpoint, ttlLong = false))
     }
 
     private fun content(text: String, breakpoint: Boolean): JsonElement =

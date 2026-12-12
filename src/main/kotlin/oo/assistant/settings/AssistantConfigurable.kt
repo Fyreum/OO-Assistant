@@ -20,11 +20,12 @@ import com.intellij.ui.dsl.builder.panel
 import com.intellij.ui.dsl.builder.rows
 import com.intellij.ui.dsl.builder.selected
 import oo.assistant.llm.LiteLlmClient
+import oo.assistant.mcp.McpServersPanel
 import javax.swing.DefaultComboBoxModel
 import javax.swing.JCheckBox
 
-/** Einstellungen › Tools › OO-Assistant */
-class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
+/** Einstellungen › Tools › OO Assistant */
+class AssistantConfigurable : BoundConfigurable("OO Assistant") {
     private val s get() = AssistantSettings.get()
     private var url = ""
     private var key = ""
@@ -126,6 +127,20 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
                     textField().bindText({ s.commitConvention.orEmpty() }, { s.commitConvention = it }).columns(COLUMNS_LARGE)
                 }
             }
+            group("MCP-Server (Streamable HTTP)") {
+                val servers = McpServersPanel()
+                row {
+                    cell(servers.component).align(AlignX.FILL)
+                        .onApply { servers.apply() }
+                        .onReset { servers.reset() }
+                        .onIsModified { servers.isModified() }
+                }
+                row {
+                    comment("Tools interner MCP-Server (z. B. Jira, Confluence) stehen dem Agenten als <code>mcp__name__tool</code> zur " +
+                        "Verfügung. Nur HTTP-Server – lokale stdio-Server (Prozesse) werden nicht unterstützt. Verbindung über Proxy " +
+                        "und Zertifikatsspeicher der IDE; selbst signierte Zertifikate unter Tools › Server Certificates hinterlegen.")
+                }
+            }
             group("Verlauf") {
                 row("Chats aufbewahren (Tage, 0 = unbegrenzt):") { intTextField(0..3650).bindIntText(s::historyRetentionDays) }
             }
@@ -160,7 +175,7 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
     }
 }
 
-/** Einstellungen › Tools › OO-Assistant › Projekt */
+/** Einstellungen › Tools › OO Assistant › Projekt */
 class ProjectAssistantConfigurable(private val project: Project) : BoundConfigurable("Projekt") {
     override fun createPanel(): DialogPanel {
         val s = ProjectAssistantSettings.get(project)

@@ -49,7 +49,7 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
         }
 
         val conv = ChatService.get(project).current
-        conv.title = "OO-Assistant: Projektzusammenfassung"
+        conv.title = "OO Assistant: Projektzusammenfassung"
         conv.messages += ChatMessage(role = Role.USER, content = "fasse die wichtigsten punkte des projekts zusammen", mode = ChatMode.PLAN,
             attachments = listOf(AttachmentRef("src/InvoiceService.php"), AttachmentRef("PLAN.md", 10, 40), AttachmentRef("src", isDirectory = true),
                 AttachmentRef("src/InvoiceService.php", 2, 3, selection = true),
@@ -236,7 +236,7 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
             }
             findAll(panel, QuotaButton::class.java).forEach { it.showForPreview(PREVIEW_QUOTAS.first().second); it.repaint() }
             findAll(panel, ComposerPanel::class.java).single().setChatSelection(
-                AttachmentRef("", 16, 20, chat = oo.assistant.chat.ChatSnippet("OO-Assistant: Projektzusammenfassung", "Pakete unter src/main")))
+                AttachmentRef("", 16, 20, chat = oo.assistant.chat.ChatSnippet("OO Assistant: Projektzusammenfassung", "Pakete unter src/main")))
             findAll(panel, ComposerPanel::class.java).single().refreshChips()
             repeat(2) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
             if (question) {

@@ -10,6 +10,8 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.fileChooser.FileChooser
+import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.EditorKind
 import com.intellij.openapi.editor.event.EditorFactoryEvent
@@ -32,12 +34,15 @@ import com.intellij.util.ui.JBUI
 import oo.assistant.chat.AttachmentRef
 import oo.assistant.chat.ChatMode
 import oo.assistant.chat.ChatService
+import oo.assistant.chat.ImageStore
 import oo.assistant.chat.PendingQuestion
 import oo.assistant.chat.QuestionResponse
 import oo.assistant.llm.ReasoningEffort
 import oo.assistant.sandbox.ProjectSandbox
+import oo.assistant.sandbox.toNioPathOrNull
 import java.awt.BorderLayout
 import java.awt.Dimension
+import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
 import java.awt.event.FocusAdapter
 import java.awt.event.FocusEvent
@@ -63,7 +68,15 @@ class ComposerPanel(
     private val onReasoningChanged: (ReasoningEffort) -> Unit,
     /** Esc im Eingabefeld (außerhalb einer Rückfrage), z. B. um das Bearbeiten einer Nachricht abzubrechen. */
     private val onEscape: () -> Boolean = { false },
+    /** `/` am Anfang des leeren Eingabefelds: Befehlsliste anzeigen. */
+    private val onSlash: () -> Unit = {},
 ) : JPanel(BorderLayout(0, JBUI.scale(4))) {
+
+    /** Für das Plus-Menü: Regeln, die nur bei Bedarf gelten (von [ChatPanel] im Hintergrund geladen). */
+    var optionalRules: List<oo.assistant.agent.ScopedRule> = emptyList()
+
+    /** Für das Plus-Menü: „Lokale Änderungen“ anbieten (VCS-Modul aktiv). */
+    var localChangesAvailable: Boolean = false
 
     private val service = ChatService.get(project)
     private val sandbox = ProjectSandbox.get(project)
@@ -242,6 +255,11 @@ class ComposerPanel(
                     if (q.handleDigit(e.keyChar)) e.consume()
                     return
                 }
+                if (e.keyChar == '/' && input.document.length == 0) {
+                    // Zeichen normal einfügen lassen, danach die Befehlsliste öffnen
+                    javax.swing.SwingUtilities.invokeLater { if (input.text == "/") onSlash() }
+                    return
+                }
                 if (e.keyChar == '@') {
                     val pos = input.caretPosition
                     val before = if (pos > 0) input.text[pos - 1] else ' '
@@ -259,8 +277,14 @@ class ComposerPanel(
             }
         })
         val dropHandler = object : TransferHandler() {
-            override fun canImport(support: TransferSupport): Boolean = FileCopyPasteUtil.isFileListFlavorAvailable(support.dataFlavors)
-            override fun importData(support: TransferSupport): Boolean = importFiles(support.transferable)
+            // Bilder nur, wenn kein Text dabei ist (z. B. aus Office-Programmen kopiert: dann den Text einfügen)
+            override fun canImport(support: TransferSupport): Boolean =
+                FileCopyPasteUtil.isFileListFlavorAvailable(support.dataFlavors) ||
+                    (support.isDataFlavorSupported(DataFlavor.imageFlavor) && !support.isDataFlavorSupported(DataFlavor.stringFlavor))
+
+            override fun importData(support: TransferSupport): Boolean =
+                if (FileCopyPasteUtil.isFileListFlavorAvailable(support.dataFlavors)) importFiles(support.transferable)
+                else ImageClipboard.image(support.transferable)?.let { attachImage(it); true } ?: false
         }
         input.transferHandler = DelegatingTextTransferHandler(input.transferHandler, dropHandler)
         transferHandler = dropHandler
@@ -336,6 +360,9 @@ class ComposerPanel(
         dismissedSelections += sent
         refreshChips()
     }
+
+    /** Anker für Popups über dem Eingabefeld (z. B. Befehlsliste). */
+    val popupAnchor: JComponent get() = card
 
     private fun updateActiveFile() {
         val file = FileEditorManager.getInstance(project).selectedEditor?.file
@@ -488,6 +515,10 @@ class ComposerPanel(
     }
 
     fun addFile(file: VirtualFile) {
+        if (!file.isDirectory && ImageStore.isImageFile(file.name)) {
+            attachImageFile(file)
+            return
+        }
         if (!sandbox.isReadAllowed(file)) {
             statusLabel.text = "Gesperrt: ${file.name}"
             return
@@ -501,7 +532,42 @@ class ComposerPanel(
             onAttach = { ref -> service.addAttachment(ref); input.requestFocusInWindow() },
             onChooseFile = { chooseFile() },
             onChooseSymbol = { chooseSymbol() },
+            rules = optionalRules,
+            localChangesAvailable = localChangesAvailable,
+            onPasteImage = { ImageClipboard.image()?.let { attachImage(it) }; input.requestFocusInWindow() },
+            onChooseImage = { chooseImageFile() },
         ).show(attachButton)
+    }
+
+    /** Bild aus Zwischenablage bzw. Drag & Drop: im Hintergrund verkleinern und speichern, dann als Chip anzeigen. */
+    fun attachImage(image: java.awt.Image) {
+        statusLabel.text = "Bild wird vorbereitet…"
+        service.attachImage({ ImageStore.store(project, image, "Zwischenablage") }) { statusLabel.text = it.orEmpty() }
+    }
+
+    /**
+     * Bilddatei anhängen. Dateien im Projekt unterliegen der Deny-Liste; Dateien außerhalb hat der Nutzer selbst
+     * gewählt (wie beim Einfügen aus der Zwischenablage).
+     */
+    private fun attachImageFile(file: VirtualFile) {
+        val nio = file.toNioPathOrNull()
+        if (nio == null) {
+            statusLabel.text = "Bild nicht lesbar: ${file.name}"
+            return
+        }
+        if (sandbox.policy().isInsideRoot(nio) && !sandbox.isReadAllowed(file)) {
+            statusLabel.text = "Gesperrt: ${file.name}"
+            return
+        }
+        statusLabel.text = "Bild wird vorbereitet…"
+        service.attachImage({ ImageStore.storeFile(project, nio) }) { statusLabel.text = it.orEmpty() }
+    }
+
+    private fun chooseImageFile() {
+        val descriptor = FileChooserDescriptorFactory.singleFile()
+            .withTitle("Bild anhängen")
+            .withExtensionFilter("Bilder", *ImageStore.IMAGE_EXTENSIONS.toTypedArray())
+        FileChooser.chooseFile(descriptor, project, null) { attachImageFile(it) }
     }
 
     private fun importFiles(t: Transferable): Boolean {
@@ -528,7 +594,7 @@ class ComposerPanel(
 
     /** Symbol suchen und als Zeilenbereich der Datei anhängen. */
     private fun chooseSymbol() {
-        val disposable = Disposer.newDisposable("OO-Assistant symbol chooser")
+        val disposable = Disposer.newDisposable("OO Assistant symbol chooser")
         val popup = ChooseByNamePopup.createPopup(project, GotoSymbolModel2(project, disposable), null as PsiElement?)
         popup.invoke(object : ChooseByNamePopupComponent.Callback() {
             override fun elementChosen(element: Any?) {
@@ -561,7 +627,7 @@ class ComposerPanel(
         private const val MAX_LINES = 10
         private const val BAR_INSET = 8
         private const val SELECTION_DELAY_MS = 120
-        private const val PLACEHOLDER = "Nachricht an OO-Assistant…  (@ fügt Kontext hinzu)"
+        private const val PLACEHOLDER = "Nachricht an OO Assistant…  (@ Kontext, / Befehle)"
         private const val QUESTION_PLACEHOLDER = "Eigene Antwort eingeben – oder leer lassen für die gewählte Option"
     }
 }

@@ -54,7 +54,7 @@ class GetProblemsTool : AgentTool {
         // MainPassesRunner verlangt einen ProgressIndicatorEx (EmptyProgressIndicator genügt nicht).
         // Stopp-Button: runWithIndicator cancelt den Indikator sofort, die Analyse bricht dadurch ab.
         val infos: Map<Document, List<HighlightInfo>> = ToolSupport.runWithIndicator(ProgressIndicatorBase()) {
-            MainPassesRunner(ctx.project, "OO-Assistant: Analyse", null).runMainPasses(listOf(file), minSeverity)
+            MainPassesRunner(ctx.project, "OO Assistant: Analyse", null).runMainPasses(listOf(file), minSeverity)
         }
         val from = args.optInt("start_line") ?: 1
         val to = args.optInt("end_line") ?: Int.MAX_VALUE

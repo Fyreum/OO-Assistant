@@ -33,8 +33,12 @@ data class AttachmentRef(
     val selection: Boolean = false,
     /** Im Chat markierter Text; [path] ist dann leer, [startLine]/[endLine] beziehen sich auf die Nachricht. */
     val chat: ChatSnippet? = null,
+    /** Kontext ohne Datei (lokale Änderungen, Regel); [path] ist dann leer. */
+    val special: SpecialContext? = null,
+    /** Angehängtes Bild (Screenshot, Bilddatei); [path] ist dann leer. */
+    val image: ImageRef? = null,
 ) {
-    val isChatSnippet: Boolean get() = chat != null
+    val isChatSnippet: Boolean get() = chat != null && chat.origin == SnippetOrigin.CHAT
 
     /** Zeilenbereich als Text („16-20“ bzw. „16“), sonst `null`. */
     val lineRange: String?
@@ -42,19 +46,82 @@ data class AttachmentRef(
 
     val label: String
         get() = when {
-            chat != null -> "Chat: " + chat.title + (lineRange?.let { " $it" } ?: "")
+            special != null -> special.label
+            image != null -> "Bild: " + image.label
+            chat != null -> chat.origin.label + ": " + chat.title + (lineRange?.let { " $it" } ?: "")
             isDirectory && (path == "." || path.isEmpty()) -> "Projektstruktur"
             else -> path.substringAfterLast('/') + (lineRange?.let { ":$it" } ?: "")
         }
 
+    /** Kurzform für Zusammenfassungen an das Modell (Pfad:Zeilen bzw. Art des Kontexts). */
+    val summaryLabel: String
+        get() = when {
+            special != null -> when (special.kind) {
+                SpecialKind.LOCAL_CHANGES -> "local changes"
+                SpecialKind.RULE -> "rule ${special.name.orEmpty()}"
+            }
+            image != null -> "image " + image.label
+            chat != null -> when (chat.origin) {
+                SnippetOrigin.CHAT -> "chat selection"
+                SnippetOrigin.CONSOLE -> "console output"
+                SnippetOrigin.CODE_BLOCK -> "code block"
+                SnippetOrigin.DIFF -> "changes: " + chat.title
+            }
+            else -> path + (lineRange?.let { ":$it" } ?: "")
+        }
+
     /** Gleiche Quelle und gleicher Bereich (unabhängig von Hash und Sichtbarkeit). */
     fun sameTarget(other: AttachmentRef): Boolean =
-        path == other.path && startLine == other.startLine && endLine == other.endLine && chat == other.chat
+        path == other.path && startLine == other.startLine && endLine == other.endLine && chat == other.chat && special == other.special &&
+            image == other.image
 }
 
-/** Im Chat markierter Text (Titel des Chats zum Zeitpunkt der Auswahl). */
+/** Herkunft eines Textausschnitts ohne Datei. */
 @Serializable
-data class ChatSnippet(val title: String, val text: String)
+enum class SnippetOrigin(val label: String) {
+    /** Im Chat markierter Text. */
+    CHAT("Chat"),
+    /** Ausgabe einer Run-/Debug-/Test-Konsole. */
+    CONSOLE("Konsole"),
+    /** Codeblock aus einer Antwort des Assistenten („Anwenden“). */
+    CODE_BLOCK("Codeblock"),
+    /** Diff aus der Versionsverwaltung (Commit-Auswahl, Commits aus dem Log, Branch gegen Basis). */
+    DIFF("Änderungen"),
+}
+
+/** Textausschnitt ohne Datei; [title] = Chat-Titel bzw. Name der Konsole oder Sprache des Codeblocks. */
+@Serializable
+data class ChatSnippet(val title: String, val text: String, val origin: SnippetOrigin = SnippetOrigin.CHAT)
+
+/**
+ * Bild im Bildspeicher des Projekts ([ImageStore]); die Datei ist unveränderlich (Name = Hash des Inhalts),
+ * damit eine einmal gesendete Nachricht bei jeder Anfrage identisch bleibt (Cache-Präfix).
+ */
+@Serializable
+data class ImageRef(
+    /** SHA-256 der gespeicherten Datei (Hex). */
+    val id: String,
+    val mime: String,
+    val width: Int,
+    val height: Int,
+    /** Herkunft für die Anzeige (Dateiname bzw. „Zwischenablage“). */
+    val name: String? = null,
+) {
+    val label: String get() = (name ?: "Bild") + " (" + width + "×" + height + ")"
+}
+
+@Serializable
+enum class SpecialKind { LOCAL_CHANGES, RULE }
+
+/** Kontext, der erst beim Senden ermittelt wird: lokale VCS-Änderungen bzw. eine Projektregel ([name]). */
+@Serializable
+data class SpecialContext(val kind: SpecialKind, val name: String? = null) {
+    val label: String
+        get() = when (kind) {
+            SpecialKind.LOCAL_CHANGES -> "Lokale Änderungen"
+            SpecialKind.RULE -> "Regel: ${name.orEmpty()}"
+        }
+}
 
 @Serializable
 data class ChatMessage(

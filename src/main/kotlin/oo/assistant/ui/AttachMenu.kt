@@ -22,7 +22,10 @@ import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import oo.assistant.agent.ScopedRule
 import oo.assistant.chat.AttachmentRef
+import oo.assistant.chat.SpecialContext
+import oo.assistant.chat.SpecialKind
 import oo.assistant.sandbox.ProjectSandbox
 import java.awt.BorderLayout
 import java.awt.Component
@@ -53,6 +56,14 @@ class AttachMenu(
     private val onAttach: (AttachmentRef) -> Unit,
     private val onChooseFile: () -> Unit,
     private val onChooseSymbol: () -> Unit,
+    /** Projektregeln aus `.oo-assistant/rules/`, die nicht immer gelten (manuell bzw. mit Dateimuster). */
+    private val rules: List<ScopedRule> = emptyList(),
+    /** VCS-Modul aktiv: „Lokale Änderungen“ anbieten. */
+    private val localChangesAvailable: Boolean = false,
+    /** Bild aus der Zwischenablage anhängen (nur angeboten, wenn dort ein Bild liegt). */
+    private val onPasteImage: (() -> Unit)? = null,
+    /** Bilddatei wählen. */
+    private val onChooseImage: (() -> Unit)? = null,
 ) {
     private sealed interface Entry
     private class Action(val text: String, val icon: Icon, val hint: String? = null, val submenu: Boolean = false, val run: () -> Unit) : Entry
@@ -156,6 +167,12 @@ class AttachMenu(
         }
         result += Action("Dateien und Ordner", AllIcons.Nodes.Folder, submenu = true) { onChooseFile() }
         result += Action("Symbole", AllIcons.Json.Object, submenu = true) { onChooseSymbol() }
+        if (onPasteImage != null && ImageClipboard.hasImage()) {
+            result += Action("Bild aus Zwischenablage", AllIcons.Actions.MenuPaste, hint = "Screenshot") { onPasteImage.invoke() }
+        }
+        if (onChooseImage != null) {
+            result += Action("Bilddatei", AllIcons.FileTypes.Image, hint = "PNG, JPEG, GIF, BMP", submenu = true) { onChooseImage.invoke() }
+        }
         val open = manager.openFiles.filter { it.isValid && !it.isDirectory && sandbox.isReadAllowed(it) }
         if (open.size > 1) {
             result += Action("Alle geöffneten Dateien", AllIcons.Actions.ListFiles, hint = "${open.size} Dateien") {
@@ -163,6 +180,17 @@ class AttachMenu(
             }
         }
         result += Action("Projektstruktur", AllIcons.Actions.ProjectDirectory) { onAttach(AttachmentRef(".", isDirectory = true)) }
+        if (localChangesAvailable) {
+            result += Action("Lokale Änderungen", AllIcons.Vcs.Changelist, hint = "nicht committeter Diff") {
+                onAttach(AttachmentRef("", special = SpecialContext(SpecialKind.LOCAL_CHANGES)))
+            }
+        }
+        for (rule in rules) {
+            val hint = rule.description ?: rule.patterns.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "manuell"
+            result += Action("Regel: ${rule.name}", AllIcons.FileTypes.Text, hint = hint) {
+                onAttach(AttachmentRef("", special = SpecialContext(SpecialKind.RULE, rule.name)))
+            }
+        }
         return result
     }
 

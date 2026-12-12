@@ -152,6 +152,67 @@ class ToolsIntegrationTest : HeavyPlatformTestCase() {
         assertFalse(files.text, files.text.contains(".env"))
     }
 
+    fun testAiIgnoreAddsDenyLayerAndIsWriteProtected() = runBlocking {
+        val sandbox = ProjectSandbox.get(project)
+        val small = root.findFileByRelativePath("src/small.txt")!!
+        assertTrue(sandbox.isReadAllowed(small))
+        // `!.env` darf die globale Sperre nicht aufheben
+        write(".aiignore", "# KI-Ausschlüsse\nsrc/small.txt\n!.env\n")
+        assertFalse(sandbox.isReadAllowed(small))
+        try {
+            ReadFileTool().execute(ctx(), args("path" to ".env"))
+            fail(".env muss gesperrt bleiben")
+        } catch (_: AccessDeniedException) {
+        }
+        try {
+            sandbox.resolveForWrite(".aiignore")
+            fail(".aiignore muss für den Agenten schreibgeschützt sein")
+        } catch (_: AccessDeniedException) {
+        }
+        // Änderung greift ohne Neustart
+        WriteAction.runAndWait<Exception> { VfsUtil.saveText(root.findChild(".aiignore")!!, "") }
+        assertTrue(sandbox.isReadAllowed(small))
+    }
+
+    fun testScopedRulesPromptsAndInjection() = runBlocking {
+        write(".oo-assistant/rules/always.md", "Immer: PSR-12.")
+        write(".oo-assistant/rules/legacy.md", "---\napplies_to: \"src/*.txt\"\ndescription: Legacy\n---\nKeine neuen Abhängigkeiten.")
+        write(".oo-assistant/rules/release.md", "---\napply: manual\n---\nRelease-Checkliste.")
+        write(".oo-assistant/prompts/tests.md", "---\nmode: plan\n---\nEigene Tests: \$ARGUMENTS")
+        write(".oo-assistant/prompts/pr.md", "PR-Beschreibung schreiben.")
+
+        val rules = oo.assistant.agent.RulesLoader.load(project)
+        assertTrue(rules.text, rules.text.contains("Immer: PSR-12."))
+        assertFalse(rules.text.contains("Keine neuen Abhängigkeiten"))
+        assertEquals(setOf("legacy", "release"), rules.scoped.map { it.name }.toSet())
+
+        val commands = oo.assistant.chat.PromptLibrary.load(project).associateBy { it.name }
+        assertEquals(oo.assistant.chat.PromptCommand.Source.PROJECT, commands.getValue("tests").source)
+        assertEquals(oo.assistant.chat.ChatMode.PLAN, commands.getValue("tests").mode)
+        assertTrue(commands.containsKey("pr"))
+        assertEquals(oo.assistant.chat.PromptCommand.Source.BUILTIN, commands.getValue("explain").source)
+
+        // Anhang passt auf das Dateimuster → Regel im <context>; manuelle Regel nur auf Anforderung
+        val withFile = oo.assistant.chat.ContextComposer.compose(
+            project, oo.assistant.chat.ChatMode.ASK, "Frage", listOf(oo.assistant.chat.AttachmentRef("src/small.txt")), null, emptyList(),
+            rules = rules.scoped, injectedRules = emptySet(),
+        )
+        assertTrue(withFile.content, withFile.content.contains("<project_rule name=\"legacy\""))
+        assertFalse(withFile.content.contains("Release-Checkliste"))
+        val again = oo.assistant.chat.ContextComposer.compose(
+            project, oo.assistant.chat.ChatMode.ASK, "Frage", listOf(oo.assistant.chat.AttachmentRef("src/small.txt")), null, emptyList(),
+            rules = rules.scoped, injectedRules = setOf("legacy"),
+        )
+        assertFalse(again.content.contains("<project_rule"))
+        val manual = oo.assistant.chat.ContextComposer.compose(
+            project, oo.assistant.chat.ChatMode.ASK, "Frage #rule:release",
+            oo.assistant.chat.ContextTokens.attachments("#rule:release #rule:fehlt"), null, emptyList(),
+            rules = rules.scoped, injectedRules = emptySet(),
+        )
+        assertTrue(manual.content, manual.content.contains("Release-Checkliste"))
+        assertEquals(1, manual.warnings.size)
+    }
+
     fun testEditAndRejectRestoresOriginal() = runBlocking {
         val tracker = ChangeTracker.get(project)
         val edits = buildJsonArray {

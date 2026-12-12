@@ -67,6 +67,23 @@ class HistoryStore(project: Project) {
         listInternal().filter { it.updatedAt < limit }.forEach { delete(it.id) }
     }
 
+    /** IDs aller Bilder, auf die gespeicherte Chats verweisen (Textsuche statt vollständigem Parsen). */
+    @Synchronized
+    fun referencedImageIds(): Set<String> {
+        if (!Files.isDirectory(dir)) return emptySet()
+        val ids = HashSet<String>()
+        Files.list(dir).use { stream ->
+            stream.filter { it.fileName.toString().endsWith(".json") && it != indexFile }.toList()
+        }.forEach { file ->
+            try {
+                IMAGE_ID.findAll(file.readText()).forEach { ids += it.groupValues[1] }
+            } catch (e: Exception) {
+                LOG.info("Chat ${file.fileName} nicht lesbar: ${e.message}")
+            }
+        }
+        return ids
+    }
+
     private fun listInternal(): List<ConversationSummary> = try {
         if (indexFile.exists()) json.decodeFromString(summarySerializer, indexFile.readText()) else emptyList()
     } catch (e: Exception) {
@@ -100,5 +117,6 @@ class HistoryStore(project: Project) {
 
     companion object {
         private val LOG = logger<HistoryStore>()
+        private val IMAGE_ID = Regex("\"id\"\\s*:\\s*\"([0-9a-f]{64})\"")
     }
 }

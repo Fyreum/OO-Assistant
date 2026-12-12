@@ -17,9 +17,13 @@ import oo.assistant.changes.ChangeTracker
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.ChatMode
 import oo.assistant.chat.Conversation
+import oo.assistant.chat.ImageRef
+import oo.assistant.chat.ImageStore
 import oo.assistant.chat.QuestionResponse
 import oo.assistant.chat.Role
 import oo.assistant.chat.UserQuestion
+import oo.assistant.mcp.McpManager
+import oo.assistant.mcp.McpSettings
 import oo.assistant.llm.LiteLlmClient
 import oo.assistant.llm.LlmException
 import oo.assistant.llm.ModelCatalog
@@ -66,6 +70,8 @@ class AgentRunner(
     suspend fun run() {
         val runId = ++conversation.runCounter
         val client = withContext(Dispatchers.IO) { LiteLlmClient.fromSettings() }
+        // MCP-Tools sollen schon im ersten Lauf nach dem IDE-Start dabei sein (kurz auf die Verbindung warten)
+        if (McpSettings.servers().any { it.enabled }) McpManager.get().awaitReady(MCP_WAIT_MS)
         val tools = ToolRegistry.tools(project)
         val toolsByName = tools.associateBy { it.name }
         val toolDefinitions = ToolRegistry.definitions(tools)
@@ -73,13 +79,18 @@ class AgentRunner(
         val info = catalog.info(model)
         val cacheMode = PromptBuilder.effectiveCacheMode(settings.cacheMode, model, info?.provider)
         val anthropic = PromptBuilder.isAnthropic(info?.underlyingModel ?: model, info?.provider)
-        val builder = PromptBuilder(cacheMode, settings.anthropicLongCacheTtl, sendThinking = anthropic)
+        // Bilder nur an Modelle, die laut Katalog keine Absage erteilen (unbekannt = senden)
+        val images: ((ImageRef) -> String?)? =
+            if (info?.supportsVision == false) null else { ref -> ImageStore.dataUrl(project, ref) }
+        val builder = PromptBuilder(cacheMode, settings.anthropicLongCacheTtl, sendThinking = anthropic, images = images)
         // Gewählte Stufe nur senden, wenn das Modell sie (laut geladenem Katalog) kann
         val reasoningEffort = conversation.reasoningEffort
             .takeIf { catalog.models.isEmpty() || it in ReasoningSupport.levels(model, info) }
             ?.apiValue
         val changes = ChangeTracker.get(project)
         val sandbox = ProjectSandbox.get(project)
+        // Regeln mit Dateimuster: einmal pro Lauf laden (der Agent kann .oo-assistant/ nicht ändern)
+        val fileRules = RulesLoader.load(project).scoped.filter { it.apply == RuleApply.FILES }
         var pendingCalls: List<ToolCall> = emptyList()
         val overhead = ContextManager.overheadTokens(conversation.frozenContext, toolDefinitions)
         val maxOutput = catalog.maxOutputTokens(model)
@@ -175,9 +186,11 @@ class AgentRunner(
                 }
 
                 val results = executeToolCalls(toolCalls, toolsByName, runId, changes, sandbox, truncatedIds, maxOutput)
+                val injected = if (fileRules.isEmpty()) mutableSetOf() else RuleInjection.injectedNames(conversation).toMutableSet()
                 for ((call, toolResult) in results) {
+                    val rules = if (fileRules.isEmpty() || toolResult.isError) "" else rulesFor(call, fileRules, injected, sandbox)
                     host.append(ChatMessage(
-                        Role.TOOL, content = toolResult.text, toolCallId = call.id, toolName = call.name,
+                        Role.TOOL, content = toolResult.text + rules, toolCallId = call.id, toolName = call.name,
                         isError = toolResult.isError, runId = runId,
                     ))
                 }
@@ -296,6 +309,32 @@ class AgentRunner(
         return finish(call, number, result)
     }
 
+    /**
+     * Regeln mit Dateimuster für die Pfade eines Tool-Aufrufs, die im gesendeten Verlauf noch fehlen. Werden an das
+     * Tool-Ergebnis angehängt (append-only, Cache bleibt erhalten); [injected] wird fortgeschrieben.
+     */
+    private fun rulesFor(call: ToolCall, rules: List<ScopedRule>, injected: MutableSet<String>, sandbox: ProjectSandbox): String {
+        val args = try {
+            StreamAccumulator.json.parseToJsonElement(call.arguments.ifBlank { "{}" }).jsonObject
+        } catch (_: Exception) {
+            return ""
+        }
+        val paths = PATH_ARGS.mapNotNull { (args[it] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+            .mapNotNull { raw ->
+                try {
+                    val policy = sandbox.policy()
+                    policy.relative(policy.resolveForRead(raw))
+                } catch (_: Exception) {
+                    raw.replace('\\', '/').removePrefix("./").trim('/').takeIf { it.isNotBlank() }
+                }
+            }
+        if (paths.isEmpty()) return ""
+        val matching = RuleInjection.matching(rules, paths, injected)
+        if (matching.isEmpty()) return ""
+        matching.forEach { injected += it.name.lowercase() }
+        return "\n\nProject rules for this path (follow them for all work on matching files):\n" + RuleInjection.renderAll(matching)
+    }
+
     /** Vollständig gestreamte Argumente sind ein JSON-Objekt; ein am Limit abgeschnittenes Präfix nie. */
     private fun isCompleteArguments(arguments: String): Boolean =
         arguments.isNotBlank() && runCatching { StreamAccumulator.json.parseToJsonElement(arguments) is JsonObject }.getOrDefault(false)
@@ -308,12 +347,15 @@ class AgentRunner(
     }
 
     private suspend fun confirm(message: String): Boolean = withContext(Dispatchers.EDT) {
-        Messages.showYesNoDialog(project, message, "OO-Assistant", "Erlauben", "Ablehnen", Messages.getQuestionIcon()) == Messages.YES
+        Messages.showYesNoDialog(project, message, "OO Assistant", "Erlauben", "Ablehnen", Messages.getQuestionIcon()) == Messages.YES
     }
 
     companion object {
         private val LOG = logger<AgentRunner>()
+        private const val MCP_WAIT_MS = 15_000L
         /** Höchstens alle 50 ms ein StreamDelta-Event. */
         private const val STREAM_EMIT_INTERVAL_NANOS = 50_000_000L
+        /** Argumente, die bei Tools einen Dateipfad enthalten (für Regeln mit Dateimuster). */
+        private val PATH_ARGS = listOf("path", "from", "to", "source", "target", "destination", "new_path")
     }
 }

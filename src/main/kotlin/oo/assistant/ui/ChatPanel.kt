@@ -35,7 +35,10 @@ import oo.assistant.changes.ChangeTracker
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.ChatMode
 import oo.assistant.chat.ChatService
+import oo.assistant.chat.ContextTokens
 import oo.assistant.chat.ConversationSummary
+import oo.assistant.chat.PromptCommand
+import oo.assistant.chat.PromptLibrary
 import oo.assistant.chat.EditorContext
 import oo.assistant.chat.Role
 import oo.assistant.chat.UserQuestions
@@ -98,6 +101,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         onModelChanged = { selectModel(it) },
         onReasoningChanged = { service.setReasoningEffort(it) },
         onEscape = { cancelEdit() },
+        onSlash = { showCommands() },
     )
     private val reviewBanner = RoundedPanel(BorderLayout(JBUI.scale(8), 0), ChatTheme.RADIUS, JBColor(0xFFF4D6, 0x3B3626)).apply {
         border = JBUI.Borders.empty(ChatTheme.PAD_V - 2, ChatTheme.PAD_H, ChatTheme.PAD_V - 2, ChatTheme.PAD_V - 2)
@@ -146,6 +150,9 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
     /** Tool-Liste für die Beschreibung der Aufrufe (einmal pro Panel statt pro Zeile). */
     private val tools by lazy { ToolRegistry.tools(project) }
+
+    /** Slash-Befehle (eingebaut + Prompt-Dateien); im Hintergrund aktualisiert. */
+    private var commands: List<PromptCommand> = PromptLibrary.BUILTIN
 
     /** Laufzustand laut letztem [AgentEvent.RunStateChanged] (der Job ist beim Ereignis evtl. noch aktiv). */
     private var running = service.isRunning
@@ -202,6 +209,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
         renderConversation()
         loadModels()
+        reloadLibrary()
         composer.quota.refresh(force = false)
         updateReviewBanner()
         composer.setRunning(service.isRunning)
@@ -226,7 +234,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             add(action("Projektregeln neu laden", AllIcons.Actions.Refresh) { reloadRules() })
             add(action("Regeldatei öffnen/anlegen", AllIcons.Actions.MenuOpen) { RulesFile.openOrCreate(project) })
             add(action("Einstellungen", AllIcons.General.Settings, enabledWhileRunning = true) {
-                ShowSettingsUtil.getInstance().showSettingsDialog(project, "OO-Assistant")
+                ShowSettingsUtil.getInstance().showSettingsDialog(project, "OO Assistant")
             })
         }
         val toolbar = ActionManager.getInstance().createActionToolbar("OOAssistantChat", group, true)
@@ -251,7 +259,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private fun showHistory() {
         val items = service.history()
         if (items.isEmpty()) {
-            Messages.showInfoMessage(project, "Noch keine gespeicherten Chats in diesem Projekt.", "OO-Assistant")
+            Messages.showInfoMessage(project, "Noch keine gespeicherten Chats in diesem Projekt.", "OO Assistant")
             return
         }
         val format = SimpleDateFormat("dd.MM.yyyy HH:mm")
@@ -274,7 +282,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
     private fun deleteChat() {
         val conv = service.current
-        if (Messages.showYesNoDialog(project, "Chat „${conv.title}“ löschen?", "OO-Assistant", null) == Messages.YES) service.delete(conv.id)
+        if (Messages.showYesNoDialog(project, "Chat „${conv.title}“ löschen?", "OO Assistant", null) == Messages.YES) service.delete(conv.id)
     }
 
     private fun reloadRules() {
@@ -289,29 +297,49 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
     // ------------------------------------------------------------------ Senden
 
-    private fun send(override: String?) {
+    /**
+     * Sendet die Eingabe (bzw. [override]). Slash-Befehle werden über die Prompt-Bibliothek expandiert; ein
+     * unbekannter Befehl lädt die Bibliothek einmal neu ([libraryReloaded]), bevor er als normaler Text gilt.
+     */
+    private fun send(override: String?, libraryReloaded: Boolean = false) {
         if (service.isRunning) return
         // Vorgegebener Text (z. B. „Plan umsetzen“) ersetzt keine bearbeitete Nachricht
         if (override != null) cancelEdit()
         val edit = editing
         val text = override ?: composer.input.text
-        // Markierungen in Editoren und im Chat gehen als eigene Anhänge mit
+        // Markierungen in Editoren und im Chat gehen als eigene Anhänge mit, ebenso #localChanges / #rule:name
         val selections = composer.selectionAttachments()
-        val attachments = service.pendingAttachments + selections
+        val attachments = ContextTokens.merge(service.pendingAttachments, selections, ContextTokens.attachments(text))
         if (text.isBlank() && attachments.isEmpty()) return
         if (edit == null) COMPACT_COMMAND.matchEntire(text.trim())?.let { match ->
             service.compact(match.groupValues[1].trim().ifBlank { null })
             if (override == null) composer.input.text = ""
             return
         }
-        service.setMode(composer.mode)
+        val parsed = if (override == null) PromptLibrary.parse(text) else null
+        val command = parsed?.let { (name, _) -> commands.firstOrNull { it.name == name } }
+        if (parsed != null && command == null && parsed.first !in PromptLibrary.RESERVED) {
+            if (!libraryReloaded) {
+                // Neu angelegte Prompt-Datei? Bibliothek nachladen und erneut versuchen
+                uiScope.launch {
+                    loadLibrary()
+                    if (composer.input.text == text && !service.isRunning) send(null, libraryReloaded = true)
+                }
+                return
+            }
+            composer.statusLabel.text = "Unbekannter Befehl /${parsed.first} – als Text gesendet"
+        }
         composer.model?.let { service.setModel(it) }
         service.setReasoningEffort(composer.reasoningEffort)
+        service.setMode(command?.mode ?: composer.mode)
         val editorContext = if (composer.includeActiveFile) editorContext() else null
+        fun dispatch(replaceFrom: Int?): Boolean =
+            if (command != null) service.runCommand(command, parsed.second, attachments, editorContext, replaceFrom)
+            else service.send(text, attachments, editorContext, replaceFrom)
         if (edit != null) {
             // Vor dem Senden beenden: das Kürzen des Verlaufs rendert den Chat neu
             endEdit()
-            if (!service.send(text, attachments, editorContext, replaceFrom = edit.index)) {
+            if (!dispatch(edit.index)) {
                 startEdit(edit.index, restoreFrom = edit)
                 return
             }
@@ -322,10 +350,93 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             return
         }
         // Nur bei Erfolg leeren – sonst (z. B. kein Modell gewählt) bleiben Text und Anhänge erhalten
-        if (!service.send(text, attachments, editorContext)) return
+        if (!dispatch(null)) return
         if (override == null) composer.input.text = ""
         service.clearAttachments()
         selectionsSent(selections)
+    }
+
+    // ------------------------------------------------------------------ Prompt-Bibliothek / Slash-Befehle
+
+    /** Lädt Befehle, optionale Regeln und VCS-Verfügbarkeit im Hintergrund neu. */
+    private fun reloadLibrary() {
+        uiScope.launch { loadLibrary() }
+    }
+
+    private suspend fun loadLibrary() {
+        try {
+            commands = withContext(Dispatchers.IO) { PromptLibrary.load(project) }
+            composer.optionalRules = withContext(Dispatchers.IO) { oo.assistant.agent.RulesLoader.load(project).scoped }
+            composer.localChangesAvailable = tools.any { it.name == "vcs_diff" }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            com.intellij.openapi.diagnostic.logger<ChatPanel>().info("Prompt-Bibliothek nicht ladbar: ${e.message}")
+        }
+    }
+
+    private sealed interface CommandEntry {
+        data class Command(val command: PromptCommand) : CommandEntry
+        data object Compact : CommandEntry
+        data object NewPrompt : CommandEntry
+    }
+
+    /** Befehlsliste über dem Eingabefeld (nach `/` im leeren Feld); Tippen filtert. */
+    private fun showCommands() {
+        if (service.isRunning || editing != null) return
+        val entries: List<CommandEntry> = commands.map { CommandEntry.Command(it) } + CommandEntry.Compact + CommandEntry.NewPrompt
+        fun title(entry: CommandEntry): String = when (entry) {
+            is CommandEntry.Command -> "/" + entry.command.name
+            CommandEntry.Compact -> "/compact"
+            CommandEntry.NewPrompt -> "Neuer Projekt-Prompt…"
+        }
+        val popup = JBPopupFactory.getInstance().createPopupChooserBuilder(entries)
+            .setRenderer(textListCellRenderer<CommandEntry> { entry ->
+                val detail = when (entry) {
+                    is CommandEntry.Command -> entry.command.description +
+                        (entry.command.mode?.let { " · ${it.label}" } ?: "") +
+                        (if (entry.command.source != PromptCommand.Source.BUILTIN) " · ${entry.command.source.label}" else "")
+                    CommandEntry.Compact -> "Kontext komprimieren"
+                    CommandEntry.NewPrompt -> "Datei in ${PromptLibrary.PROJECT_DIR}/ anlegen"
+                }
+                noHtml(title(entry) + "   " + detail)
+            })
+            .setNamerForFiltering { title(it) }
+            .setItemChosenCallback { entry ->
+                when (entry) {
+                    is CommandEntry.Command -> setInput("/" + entry.command.name + " ")
+                    CommandEntry.Compact -> setInput("/compact")
+                    CommandEntry.NewPrompt -> {
+                        composer.input.text = ""
+                        createProjectPrompt()
+                    }
+                }
+            }
+            .setRequestFocus(true)
+            .createPopup()
+        showAbove(popup, composer.popupAnchor)
+        // Liste für das nächste Mal aktualisieren (neue Prompt-Dateien)
+        reloadLibrary()
+    }
+
+    private fun setInput(text: String) {
+        composer.input.text = text
+        composer.input.requestFocusInWindow()
+        composer.input.caretPosition = composer.input.document.length
+    }
+
+    /** Fragt nach einem Namen und legt `.oo-assistant/prompts/<name>.md` mit Vorlage an (bzw. öffnet ihn). */
+    private fun createProjectPrompt() {
+        val name = Messages.showInputDialog(
+            project,
+            "Name des Befehls (Kleinbuchstaben, Ziffern, - und _). Aufruf später mit /name:",
+            "Neuer Projekt-Prompt", null, "", object : com.intellij.openapi.ui.InputValidator {
+                override fun checkInput(inputString: String?) = PromptLibrary.isValidName(inputString.orEmpty().trim())
+                override fun canClose(inputString: String?) = checkInput(inputString)
+            },
+        )?.trim() ?: return
+        RulesFile.openOrCreateProjectFile(project, "${PromptLibrary.PROJECT_DIR}/$name.md", PromptLibrary.template(name), "Prompt-Datei")
+        reloadLibrary()
     }
 
     /** Gesendete Markierungen nicht erneut anbieten; die Markierung im Chat wird aufgehoben. */
@@ -529,7 +640,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         mode = composer.mode,
         // Ungeladene Zugangsdaten zählen nicht als fehlend: loadModels() lädt sie und aktualisiert die Ansicht
         configured = CredentialsStore.cachedOrNull()?.isComplete,
-        onOpenSettings = { ShowSettingsUtil.getInstance().showSettingsDialog(project, "OO-Assistant") },
+        onOpenSettings = { ShowSettingsUtil.getInstance().showSettingsDialog(project, "OO Assistant") },
         onModeSelected = { mode ->
             composer.mode = mode
             service.setMode(mode)
@@ -652,6 +763,11 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             }
             is AgentEvent.MessageAdded -> {
                 if (event.message.role == Role.ASSISTANT) flushStream()
+                // Auch über Editor-Aktionen gesendete Markierungen nicht erneut als Chip anbieten
+                if (event.message.role == Role.USER) {
+                    event.message.attachments.filter { it.selection }.takeIf { it.isNotEmpty() }
+                        ?.let { sent -> composer.consumeSelections(sent.map { it.copy(contentHash = null) }) }
+                }
                 render(event.message, live = true, index = event.index)
                 updateContinueButtons()
                 // Eigene Nachricht: immer ans Ende springen und wieder mitscrollen
@@ -692,6 +808,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                     updateReviewBanner()
                     composer.quota.refresh()
                     titleLabel.text = service.current.title
+                    reloadLibrary()
                 } else {
                     cancelEdit()
                     composer.statusLabel.text = "Arbeitet…"
@@ -777,7 +894,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 add(FlatButton("Review", tooltip = "Änderungen im Diff prüfen", surface = 1, filled = true) { openReview() })
                 add(iconButton(AllIcons.Actions.Checked, "Alle übernehmen", surface = 1) { uiScope.launch { changes.acceptAll() } })
                 add(iconButton(AllIcons.Actions.Rollback, "Alle verwerfen", surface = 1) {
-                    if (Messages.showYesNoDialog(project, "Alle ${pending.size} Änderungen des Agenten verwerfen?", "OO-Assistant", null) == Messages.YES) {
+                    if (Messages.showYesNoDialog(project, "Alle ${pending.size} Änderungen des Agenten verwerfen?", "OO Assistant", null) == Messages.YES) {
                         uiScope.launch { changes.rejectAll() }
                     }
                 })

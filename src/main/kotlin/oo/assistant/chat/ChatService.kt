@@ -2,6 +2,7 @@ package oo.assistant.chat
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
@@ -23,9 +24,11 @@ import oo.assistant.agent.AgentRunner
 import oo.assistant.agent.ContextManager
 import oo.assistant.agent.ProjectContextBuilder
 import oo.assistant.agent.Prompts
+import oo.assistant.agent.RuleInjection
 import oo.assistant.agent.RulesLoader
 import oo.assistant.agent.RunHost
 import oo.assistant.llm.LiteLlmClient
+import oo.assistant.llm.ModelCatalog
 import oo.assistant.llm.ReasoningEffort
 import oo.assistant.llm.Usage
 import oo.assistant.settings.AssistantSettings
@@ -55,7 +58,11 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
     val isRunning: Boolean get() = job?.isActive == true
 
     init {
-        scope.launch(Dispatchers.IO) { store.cleanup(AssistantSettings.get().historyRetentionDays) }
+        scope.launch(Dispatchers.IO) {
+            store.cleanup(AssistantSettings.get().historyRetentionDays)
+            // Bilder, auf die kein gespeicherter Chat mehr verweist (gelöschte bzw. abgelaufene Chats)
+            ImageStore.prune(project, store.referencedImageIds())
+        }
     }
 
     // ------------------------------------------------------------ Chats verwalten
@@ -197,15 +204,26 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
 
     /**
      * Sendet eine Nutzernachricht. Mit [replaceFrom] wird die bearbeitete Nutzernachricht an diesem Index
-     * samt allen folgenden Nachrichten vorher gelöscht. Liefert `false`, wenn nichts gesendet wurde.
+     * samt allen folgenden Nachrichten vorher gelöscht. [prompt] ersetzt den Text für das Modell (z. B. ein
+     * expandierter Slash-Befehl), angezeigt wird weiterhin [text]. Liefert `false`, wenn nichts gesendet wurde.
      */
-    fun send(text: String, attachments: List<AttachmentRef>, editor: EditorContext?, replaceFrom: Int? = null): Boolean {
+    fun send(
+        text: String,
+        attachments: List<AttachmentRef>,
+        editor: EditorContext?,
+        replaceFrom: Int? = null,
+        prompt: String? = null,
+    ): Boolean {
         if (isRunning || (text.isBlank() && attachments.isEmpty())) return false
         val conv = current
         val mode = conv.mode
         val model = conv.model.ifBlank { AssistantSettings.get().chatModel.orEmpty() }
         if (model.isBlank()) {
             append(ChatMessage(Role.NOTICE, content = "Kein Modell gewählt. Bitte ein Modell auswählen oder in den Einstellungen festlegen.", isError = true))
+            return false
+        }
+        if (attachments.any { it.image != null } && ModelCatalog.get().info(model)?.supportsVision == false) {
+            append(ChatMessage(Role.NOTICE, content = "Das Modell $model verarbeitet laut LiteLLM keine Bilder. Bitte ein Modell mit Bildunterstützung wählen oder die Bilder entfernen.", isError = true))
             return false
         }
         if (replaceFrom != null && !truncateFrom(conv, replaceFrom)) return false
@@ -215,7 +233,11 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
             try {
                 if (conv.frozenContext == null) freezeContext(conv)
                 val previous = synchronized(conv) { conv.messages.flatMap { it.attachments } }
-                val composed = ContextComposer.compose(project, mode, text, attachments, editor, previous)
+                val scopedRules = RulesLoader.load(project).scoped
+                val composed = ContextComposer.compose(
+                    project, mode, prompt ?: text, attachments, editor, previous,
+                    rules = scopedRules, injectedRules = RuleInjection.injectedNames(conv),
+                )
                 composed.warnings.forEach { append(ChatMessage(Role.NOTICE, content = it, isError = true)) }
                 append(ChatMessage(Role.USER, content = composed.content, display = text, attachments = composed.attachments, mode = mode))
                 persist()
@@ -236,6 +258,143 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
 
     fun stop() {
         job?.cancel()
+    }
+
+    /**
+     * Führt einen Slash-Befehl aus: wechselt ggf. in dessen Modus und sendet den expandierten Prompt.
+     * Im Verlauf erscheint `/name Zusatztext`.
+     */
+    fun runCommand(
+        command: PromptCommand,
+        arguments: String,
+        attachments: List<AttachmentRef>,
+        editor: EditorContext?,
+        replaceFrom: Int? = null,
+    ): Boolean {
+        if (isRunning) return false
+        command.mode?.let { setMode(it) }
+        val display = ("/" + command.name + " " + arguments.trim()).trim()
+        return send(display, attachments, editor, replaceFrom, prompt = command.expand(arguments))
+    }
+
+    /**
+     * Editor-Aktion: Befehl auf eine Markierung bzw. – ohne Markierung – auf das Symbol an der Cursorposition
+     * (umschließende Methode/Klasse) anwenden. Die Symbolsuche läuft im Hintergrund.
+     */
+    fun runCommandOnCode(command: PromptCommand, arguments: String, target: CodeTarget): Boolean =
+        runCommandAsync(command, arguments, EditorContext(target.path, target.caretLine)) {
+            listOfNotNull(target.selection ?: EditorTargets.enclosingSymbol(project, target.path, target.caretLine))
+        }
+
+    /**
+     * Startet einen Befehl, dessen Kontext erst im Hintergrund ermittelt wird (Symbol am Cursor, Diffs aus der
+     * Versionsverwaltung). Wirft [prepare] eine Exception, erscheint deren Text als Hinweis im Chat.
+     */
+    fun runCommandAsync(
+        command: PromptCommand,
+        arguments: String,
+        editor: EditorContext? = null,
+        prepare: suspend () -> List<AttachmentRef>,
+    ): Boolean {
+        if (isRunning) return false
+        scope.launch {
+            val refs = try {
+                prepare()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LOG.info("Kontext für /${command.name} nicht ermittelbar", e)
+                withContext(Dispatchers.EDT) {
+                    append(ChatMessage(Role.NOTICE, content = e.message ?: "Kontext konnte nicht ermittelt werden.", isError = true))
+                }
+                return@launch
+            }
+            withContext(Dispatchers.EDT) {
+                // Läuft inzwischen etwas anderes? Sonst meldet send() Probleme (z. B. kein Modell) selbst im Chat.
+                if (isRunning) {
+                    append(ChatMessage(Role.NOTICE, content = "Es läuft bereits eine Anfrage – bitte warten oder abbrechen.", isError = true))
+                } else {
+                    runCommand(command, arguments, refs, editor)
+                }
+            }
+        }
+        return true
+    }
+
+    /**
+     * Neuer Chat mit einer bereits beantworteten Anfrage (z. B. Ergebnis der Commit-Prüfung), damit der Nutzer
+     * dort nachfragen kann. [prompt] und [attachments] werden wie eine normale Nachricht aufbereitet.
+     */
+    fun openAnswered(title: String, display: String, prompt: String, attachments: List<AttachmentRef>, answer: String, model: String): Boolean {
+        if (isRunning) return false
+        scope.launch {
+            val composed = ContextComposer.compose(project, ChatMode.ASK, prompt, attachments, null, emptyList())
+            withContext(Dispatchers.EDT) {
+                if (isRunning) return@withContext
+                newChat()
+                val conv = current
+                conv.title = title
+                conv.titleGenerated = true
+                if (model.isNotBlank()) conv.model = model
+                setMode(ChatMode.ASK)
+                append(ChatMessage(Role.USER, content = composed.content, display = display, attachments = composed.attachments, mode = ChatMode.ASK))
+                append(ChatMessage(Role.ASSISTANT, content = answer))
+                persist()
+                emit(AgentEvent.ConversationChanged(conv.id))
+            }
+        }
+        return true
+    }
+
+    /**
+     * Bild im Hintergrund aufbereiten (verkleinern, speichern) und als Anhang ins Eingabefeld legen.
+     * [onDone] erhält im EDT `null` bzw. eine Fehlermeldung.
+     */
+    fun attachImage(load: () -> ImageRef, onDone: (String?) -> Unit) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    Result.success(load())
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LOG.info("Bild konnte nicht angehängt werden", e)
+                    Result.failure(e)
+                }
+            }
+            withContext(Dispatchers.EDT) {
+                result.fold(
+                    onSuccess = { ref ->
+                        if (pending.count { it.image != null } >= ImageStore.MAX_IMAGES_PER_MESSAGE) {
+                            onDone("Höchstens ${ImageStore.MAX_IMAGES_PER_MESSAGE} Bilder pro Nachricht.")
+                        } else {
+                            addAttachment(AttachmentRef("", image = ref))
+                            onDone(null)
+                        }
+                    },
+                    onFailure = { onDone("Bild nicht übernommen: ${it.message ?: it.javaClass.simpleName}") },
+                )
+            }
+        }
+    }
+
+    /**
+     * „Anwenden“ an einem Codeblock: lässt den Agenten (Code-Modus) den Block in [targetPath] einarbeiten –
+     * bzw. eine passende Datei selbst wählen, wenn [targetPath] fehlt. Die Änderung landet im Review.
+     */
+    fun applyCodeBlock(code: String, language: String, targetPath: String?): Boolean {
+        if (isRunning) return false
+        setMode(ChatMode.CODE)
+        val snippet = AttachmentRef("", chat = ChatSnippet(language.ifBlank { "code" }, code, SnippetOrigin.CODE_BLOCK))
+        val display = if (targetPath != null) "Codeblock in `$targetPath` übernehmen" else "Codeblock übernehmen"
+        val prompt = buildString {
+            append("Übernimm den angehängten Codeblock ")
+            append(if (targetPath != null) "in `$targetPath`" else "in die passende Datei (bestimme sie aus dem Verlauf; im Zweifel ask_user)")
+            append(". Arbeite ihn passend in den vorhandenen Code ein und übernimm nur die gezeigten Änderungen – nichts anderes umbauen. ")
+            append("Ist der Block nur ein Ausschnitt, ersetze die entsprechende Stelle; Platzhalter wie `...` oder `// …` stehen für unveränderten Code. ")
+            append("Existiert die Datei nicht, lege sie an. Prüfe danach mit get_problems.")
+        }
+        return send(display, listOf(snippet), null, prompt = prompt)
     }
 
     /**

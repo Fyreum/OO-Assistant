@@ -13,7 +13,7 @@ import java.nio.file.Files
 
 object RulesFile {
     private val TEMPLATE = """
-        # Projektregeln für OO-Assistant
+        # Projektregeln für OO Assistant
 
         Diese Datei wird in jeden Chat dieses Projekts als Regelwerk eingelesen.
 
@@ -35,8 +35,17 @@ object RulesFile {
 
     /** Vom Nutzer ausgelöst: Regeldatei öffnen bzw. mit Vorlage anlegen – nur innerhalb des Projekts. */
     fun openOrCreate(project: Project) {
-        if (project.basePath == null) return
         val rel = ProjectAssistantSettings.get(project).rulesPath?.takeIf { it.isNotBlank() }?.trim() ?: DEFAULT_PATH
+        openOrCreateProjectFile(project, rel, TEMPLATE, "Regeldatei")
+    }
+
+    /**
+     * Vom Nutzer ausgelöst: Datei unter `.oo-assistant/` (Regel, Prompt …) öffnen bzw. mit [template] anlegen.
+     * Lage im Projekt, Deny-List und Symlinks werden geprüft; der Schreibschutz für `.oo-assistant/` gilt
+     * nur für den Agenten, nicht für diese Nutzeraktion.
+     */
+    fun openOrCreateProjectFile(project: Project, rel: String, template: String, kind: String) {
+        if (project.basePath == null) return
         val sandbox = ProjectSandbox.get(project)
         val path = try {
             val policy = sandbox.policy()
@@ -50,14 +59,14 @@ object RulesFile {
             if (!Files.exists(resolved)) sandbox.resolveRulesFileForUser(rel)
             resolved
         } catch (e: AccessDeniedException) {
-            Messages.showErrorDialog(project, "Die Regeldatei '$rel' kann nicht geöffnet oder angelegt werden:\n${e.message}", "OO-Assistant")
+            Messages.showErrorDialog(project, "$kind '$rel' kann nicht geöffnet oder angelegt werden:\n${e.message}", "OO Assistant")
             return
         }
         var file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
         if (file == null) {
-            WriteCommandAction.writeCommandAction(project).withName("Regeldatei anlegen").run<java.io.IOException> {
+            WriteCommandAction.writeCommandAction(project).withName("$kind anlegen").run<java.io.IOException> {
                 val dir = VfsUtil.createDirectoryIfMissing(path.parent.toString().replace('\\', '/')) ?: return@run
-                file = dir.createChildData(this, path.fileName.toString()).also { VfsUtil.saveText(it, TEMPLATE) }
+                file = dir.createChildData(this, path.fileName.toString()).also { VfsUtil.saveText(it, template) }
             }
         }
         file?.let { OpenFileDescriptor(project, it).navigate(true) }

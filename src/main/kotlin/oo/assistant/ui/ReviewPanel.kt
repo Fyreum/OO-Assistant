@@ -94,7 +94,7 @@ class ReviewPanel(
             add(simple("Datei übernehmen", AllIcons.Actions.Checked) { selected()?.let { c -> launchAction { tracker.acceptFile(c.path) } } })
             add(simple("Datei verwerfen", AllIcons.Actions.Rollback) {
                 selected()?.let { c ->
-                    if (Messages.showYesNoDialog(this@ReviewPanel, "Änderungen an ${c.path} verwerfen?", "OO-Assistant", null) == Messages.YES) {
+                    if (Messages.showYesNoDialog(this@ReviewPanel, "Änderungen an ${c.path} verwerfen?", "OO Assistant", null) == Messages.YES) {
                         launchAction { tracker.rejectFile(c.path) }
                     }
                 }
@@ -102,7 +102,7 @@ class ReviewPanel(
             addSeparator()
             add(simple("Alle übernehmen", AllIcons.Actions.CheckMulticaret) { launchAction { tracker.acceptAll() } })
             add(simple("Alle verwerfen", AllIcons.Actions.Cancel) {
-                if (Messages.showYesNoDialog(this@ReviewPanel, "Alle Agent-Änderungen verwerfen?", "OO-Assistant", null) == Messages.YES) {
+                if (Messages.showYesNoDialog(this@ReviewPanel, "Alle Agent-Änderungen verwerfen?", "OO Assistant", null) == Messages.YES) {
                     launchAction { tracker.rejectAll() }
                 }
             })

@@ -91,7 +91,7 @@ class WelcomeView(
         }, BorderLayout.WEST)
         add(JPanel(StackLayout(JBUI.scale(2))).apply {
             isOpaque = false
-            add(JBLabel("OO-Assistant").apply { font = ChatTheme.boldFont().deriveFont(ChatTheme.fontSize() * 1.35f) })
+            add(JBLabel("OO Assistant").apply { font = ChatTheme.boldFont().deriveFont(ChatTheme.fontSize() * 1.35f) })
             add(text("Dein KI-Assistent für $projectName – fragen, planen und umsetzen, direkt im Projekt.", ChatTheme.muted))
         }, BorderLayout.CENTER)
     }
@@ -106,7 +106,7 @@ class WelcomeView(
             add(JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER))).apply {
                 isOpaque = false
                 add(JBLabel("Verbindung einrichten").apply { font = ChatTheme.boldFont() })
-                add(text("Trage LiteLLM-URL und API-Key unter Einstellungen › Tools › OO-Assistant ein, um loszulegen.", small = true))
+                add(text("Trage LiteLLM-URL und API-Key unter Einstellungen › Tools › OO Assistant ein, um loszulegen.", small = true))
                 add(JPanel(HorizontalLayout(0)).apply {
                     isOpaque = false
                     add(FlatButton("Einstellungen öffnen", AllIcons.General.Settings, surface = 1, filled = true) { onOpenSettings() })
@@ -251,6 +251,10 @@ class WelcomeView(
             AllIcons.General.Add to "Mit @ oder + Dateien, Ordner und weiteren Kontext anhängen.",
             AllIcons.Actions.Selectall to "Markierter Code im Editor oder im Chat geht automatisch mit.",
             AllIcons.Actions.Edit to "Frühere Nachrichten lassen sich bearbeiten oder als neuen Chat forken.",
+            AllIcons.Actions.Lightning to "/ zeigt Befehle wie /explain, /tests oder /review – eigene Prompts in .oo-assistant/prompts/.",
+            AllIcons.Actions.IntentionBulb to "Alt+Enter auf einer Fehlermeldung: „Mit OO Assistant beheben“.",
+            AllIcons.Actions.EditSource to "Strg+\\ im Editor: Anweisung eingeben, der Vorschlag erscheint direkt im Code.",
+            AllIcons.FileTypes.Image to "Screenshots mit Strg+V ins Eingabefeld einfügen (Modell mit Bildunterstützung).",
             AllIcons.Actions.Collapseall to "/compact fasst lange Chats zusammen und schafft Platz im Kontext.",
         )
     }

@@ -1,8 +1,6 @@
 package oo.assistant.llm
 
 import com.intellij.openapi.diagnostic.logger
-import com.intellij.util.net.JdkProxyProvider
-import com.intellij.util.net.ssl.CertificateManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -31,7 +29,6 @@ import java.time.Duration
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import javax.net.ssl.SSLContext
 
 /**
  * OpenAI-kompatibler Client für den firmeninternen LiteLLM-Proxy.
@@ -42,7 +39,7 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
 
     init {
         if (!connection.isComplete) {
-            throw LlmException("LiteLLM-URL oder API-Key fehlt. Bitte unter Einstellungen › Tools › OO-Assistant eintragen.")
+            throw LlmException("LiteLLM-URL oder API-Key fehlt. Bitte unter Einstellungen › Tools › OO Assistant eintragen.")
         }
     }
 
@@ -129,6 +126,7 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
                 supportsReasoning = info?.bool("supports_reasoning"),
                 reasoningEfforts = info?.let(::parseReasoningEfforts).orEmpty(),
                 underlyingModel = underlying,
+                supportsVision = info?.bool("supports_vision"),
             )
             if (existing == null || (existing.maxInputTokens == null && parsed.maxInputTokens != null)) result[name] = parsed
         }
@@ -188,11 +186,8 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
     private suspend fun send(request: HttpRequest): HttpResponse<InputStream> = runInterruptible {
         try {
             httpClient().send(request, HttpResponse.BodyHandlers.ofInputStream())
-        } catch (e: javax.net.ssl.SSLHandshakeException) {
-            throw LlmException(
-                "TLS-Fehler: Das Zertifikat des Servers wird nicht vertraut. Firmen-CA unter " +
-                    "Einstellungen › Tools › Server Certificates hinzufügen. (${e.message})", cause = e,
-            )
+        } catch (e: javax.net.ssl.SSLException) {
+            throw LlmException(IdeHttp.tlsHint(e), cause = e)
         } catch (e: java.net.ConnectException) {
             throw LlmException("LiteLLM nicht erreichbar (${request.uri().host}). Proxy-Einstellungen der IDE prüfen.", cause = e)
         } catch (e: java.net.http.HttpTimeoutException) {
@@ -291,32 +286,7 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
         @Volatile
         internal var idleTimeoutOverride: Duration? = null
 
-        @Volatile
-        private var client: HttpClient? = null
-
-        @Volatile
-        private var clientSsl: SSLContext? = null
-
-        private fun httpClient(): HttpClient {
-            val ssl = CertificateManager.getInstance().sslContext
-            client?.let { if (clientSsl === ssl) return it }
-            synchronized(this) {
-                client?.let { if (clientSsl === ssl) return it }
-                val proxy = JdkProxyProvider.getInstance()
-                val created = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(20))
-                    .proxy(proxy.proxySelector)
-                    .authenticator(proxy.authenticator)
-                    .sslContext(ssl)
-                    .version(HttpClient.Version.HTTP_1_1)
-                    // Keine Weiterleitungen: sonst ginge der Bearer-Key an ein fremdes Ziel (3xx → Fehlermeldung)
-                    .followRedirects(HttpClient.Redirect.NEVER)
-                    .build()
-                client = created
-                clientSsl = ssl
-                return created
-            }
-        }
+        private fun httpClient(): HttpClient = IdeHttp.client()
 
         /** Client mit den gespeicherten Zugangsdaten (blockiert ggf. kurz beim ersten Laden). */
         fun fromSettings(): LiteLlmClient = LiteLlmClient(CredentialsStore.load())

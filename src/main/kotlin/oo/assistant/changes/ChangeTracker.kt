@@ -79,13 +79,18 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
 
     // ----------------------------------------------------------- Aufzeichnen
 
-    /** Muss vor jeder Änderung an [relPath] aufgerufen werden. [currentContent] = null, wenn Datei nicht existiert. */
+    /**
+     * Muss vor jeder Änderung an [relPath] aufgerufen werden. [currentContent] = null, wenn Datei nicht existiert.
+     * [historyLabel] ersetzt die Local-History-Marke „vor Lauf #n“ (z. B. für Inline-Bearbeitungen im Editor).
+     */
     @Synchronized
-    fun beforeChange(relPath: String, currentContent: String?, runId: Int, conversationId: String?) {
+    fun beforeChange(relPath: String, currentContent: String?, runId: Int, conversationId: String?, historyLabel: String? = null) {
         val key = normalize(relPath)
-        if (runId !in labeledRuns) {
+        if (historyLabel != null) {
+            runCatching { LocalHistory.getInstance().putSystemLabel(project, historyLabel) }
+        } else if (runId !in labeledRuns) {
             labeledRuns += runId
-            runCatching { LocalHistory.getInstance().putSystemLabel(project, "OO-Assistant: vor Lauf #$runId") }
+            runCatching { LocalHistory.getInstance().putSystemLabel(project, "OO Assistant: vor Lauf #$runId") }
         }
         val existing = pending[key]
         if (existing != null) {
@@ -168,6 +173,28 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
         pruneUnchanged(); save(); fireChanged()
     }
 
+    /**
+     * Alle Abschnitte übernehmen, die die Zeilen [fromLine] bis [toLine] (0-basiert, aktueller Stand) berühren –
+     * z. B. eine im Editor angenommene Inline-Bearbeitung, ohne andere offene Änderungen derselben Datei.
+     */
+    suspend fun acceptLines(relPath: String, fromLine: Int, toLine: Int) {
+        val key = normalize(relPath)
+        val current = currentContent(key) ?: return
+        synchronized(this) {
+            val snap = pending[key] ?: return
+            val original = snap.original ?: return
+            // Von hinten nach vorn, damit die Zeilennummern der übrigen Abschnitte im Original gültig bleiben
+            val touched = hunks(original, current)
+                .filter { it.start2 <= toLine && maxOf(it.end2, it.start2 + 1) > fromLine }
+                .sortedByDescending { it.start1 }
+            if (touched.isEmpty()) return@synchronized
+            var updated: String = original
+            for (hunk in touched) updated = LineHunks.replaceLines(updated, hunk.start1, hunk.end1, current, hunk.start2, hunk.end2)
+            pending[key] = snap.copy(original = updated)
+        }
+        pruneUnchanged(); save(); fireChanged()
+    }
+
     /** Hunk verwerfen: aktuelle Datei wird an dieser Stelle auf das Original zurückgesetzt. */
     suspend fun rejectHunk(relPath: String, hunk: LineHunks.Hunk) {
         val key = normalize(relPath)
@@ -177,7 +204,7 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
         withContext(Dispatchers.EDT) {
             val doc = FileDocumentManager.getInstance().getDocument(file) ?: return@withContext
             val updated = LineHunks.replaceLines(doc.text, hunk.start2, hunk.end2, original, hunk.start1, hunk.end1)
-            write("OO-Assistant: Abschnitt verwerfen") { doc.setText(updated) }
+            write("OO Assistant: Abschnitt verwerfen") { doc.setText(updated) }
             commitAndSave(doc)
         }
         pruneUnchanged(); save(); fireChanged()
@@ -197,7 +224,7 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
         }
         withContext(Dispatchers.EDT) {
             val existing = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
-            write("OO-Assistant: Änderung verwerfen") {
+            write("OO Assistant: Änderung verwerfen") {
                 if (!snap.existed) {
                     existing?.delete(this@ChangeTracker)
                 } else {

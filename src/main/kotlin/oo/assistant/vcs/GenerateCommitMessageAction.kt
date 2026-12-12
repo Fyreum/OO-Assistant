@@ -33,7 +33,7 @@ import java.nio.file.Path
  * Dateien auf der Deny-List werden nur mit Namen erwähnt, nie mit Inhalt; Dateien außerhalb des
  * Projekts (weitere VCS-Roots) nur mit Dateinamen.
  */
-class GenerateCommitMessageAction : DumbAwareAction("Commit-Message erzeugen (OO-Assistant)", "Commit-Message aus den ausgewählten Änderungen erzeugen", AllIcons.Actions.Lightning) {
+class GenerateCommitMessageAction : DumbAwareAction("Commit-Message erzeugen (OO Assistant)", "Commit-Message aus den ausgewählten Änderungen erzeugen", AllIcons.Actions.Lightning) {
 
     override fun getActionUpdateThread() = ActionUpdateThread.EDT
 
@@ -108,7 +108,7 @@ class GenerateCommitMessageAction : DumbAwareAction("Commit-Message erzeugen (OO
     }
 
     private fun notify(project: Project, text: String, type: NotificationType) {
-        NotificationGroupManager.getInstance().getNotificationGroup("OO-Assistant").createNotification(text, type).notify(project)
+        NotificationGroupManager.getInstance().getNotificationGroup("OO Assistant").createNotification(text, type).notify(project)
     }
 }
 

@@ -22,7 +22,7 @@ class ChatToolWindowFactory : ToolWindowFactory, DumbAware {
     }
 
     companion object {
-        const val ID = "OO-Assistant"
+        const val ID = "OO Assistant"
         const val CHAT_TAB = "Chat"
         const val REVIEW_TAB = "Änderungen"
 

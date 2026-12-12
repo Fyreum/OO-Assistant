@@ -21,9 +21,10 @@ import java.net.URI
 object MarkdownSegments {
     sealed interface Segment
     data class Text(val markdown: String) : Segment
-    data class Code(val language: String, val code: String, val closed: Boolean) : Segment
+    /** [pathHint]: Dateipfad aus der Info-Zeile (z. B. ```php src/Foo.php) – Ziel für „Anwenden“. */
+    data class Code(val language: String, val code: String, val closed: Boolean, val pathHint: String? = null) : Segment
 
-    private val fence = Regex("^ {0,3}(```+|~~~+)\\s*([\\w#+.-]*)[^\\n]*$")
+    private val fence = Regex("^ {0,3}(```+|~~~+)\\s*([\\w#+.-]*)([^\\n]*)$")
 
     fun split(markdown: String): List<Segment> {
         val result = mutableListOf<Segment>()
@@ -38,7 +39,10 @@ object MarkdownSegments {
                 continue
             }
             val marker = match.groupValues[1]
-            val lang = match.groupValues[2]
+            var lang = match.groupValues[2]
+            val hint = CodeBlockHints.fromInfo(lang + match.groupValues[3])
+            // Info-Zeile ist selbst ein Pfad ("src/Foo.php", "Foo.php"): Sprache aus der Dateiendung
+            if (hint != null && lang.isNotEmpty() && hint.startsWith(lang)) lang = hint.substringAfterLast('.')
             if (text.isNotBlank()) result += Text(text.toString().trimEnd('\n'))
             text.clear()
             val code = StringBuilder()
@@ -53,11 +57,37 @@ object MarkdownSegments {
                 code.append(l).append('\n')
                 j++
             }
-            result += Code(lang, code.toString().removeSuffix("\n"), closed)
+            result += Code(lang, code.toString().removeSuffix("\n"), closed, hint)
             i = if (closed) j + 1 else j
         }
         if (text.isNotBlank()) result += Text(text.toString().trimEnd('\n'))
         return result
+    }
+}
+
+/** Ermittelt die Zieldatei eines Codeblocks aus der Info-Zeile bzw. dem vorangehenden Text. */
+object CodeBlockHints {
+    private const val PATH = """(?:[\w.-]+/)*[\w-][\w.-]*\.[A-Za-z][A-Za-z0-9]{0,7}"""
+    private val INFO_PATH = Regex("""(?:^|[\s:="'])($PATH)(?=$|[\s:"'])""")
+    private val TEXT_PATH = Regex("""`($PATH)(?::\d+(?:[-–]\d+)?)?`""")
+
+    /** Pfad aus der Info-Zeile (```php title="src/Foo.php", ```src/Foo.php, ```php:src/Foo.php). */
+    fun fromInfo(info: String): String? {
+        val text = info.trim()
+        if (text.isEmpty()) return null
+        return INFO_PATH.findAll(text).map { it.groupValues[1] }.firstOrNull { isPlausible(it) }
+    }
+
+    /** Letzter Pfad in Backticks in den letzten beiden Zeilen vor dem Codeblock (z. B. „In `src/Foo.php`:“). */
+    fun fromText(preceding: String?): String? {
+        val tail = preceding?.trimEnd()?.lines()?.filter { it.isNotBlank() }?.takeLast(2)?.joinToString("\n") ?: return null
+        return TEXT_PATH.findAll(tail).map { it.groupValues[1] }.lastOrNull { isPlausible(it) }
+    }
+
+    private fun isPlausible(path: String): Boolean {
+        if (path.contains("..") || path.startsWith("/")) return false
+        val ext = path.substringAfterLast('.', "")
+        return ext.isNotEmpty() && ext.first().isLetter()
     }
 }
 

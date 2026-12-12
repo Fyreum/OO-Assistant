@@ -23,18 +23,53 @@ class ProjectSandbox(private val project: Project) {
     @Volatile
     private var cached: Pair<String, PathPolicy>? = null
 
+    /** Zuletzt gelesene `.aiignore` (Stempel → Muster); neu gelesen nur bei geändertem Stempel. */
+    @Volatile
+    private var aiIgnoreCache: Pair<String, List<String>> = "" to emptyList()
+
     fun policy(): PathPolicy {
         val base = project.basePath ?: throw AccessDeniedException("Projekt hat keinen Basisordner.")
         val app = AssistantSettings.get()
         val proj = ProjectAssistantSettings.get(project)
+        val aiIgnore = aiIgnore(base)
         val key = listOf(
             base, app.denyPatterns, app.writeDenyPatterns, proj.denyPatterns, proj.writeDenyPatterns,
-            proj.rulesPath, proj.readAgentsMd.toString(),
+            proj.rulesPath, proj.readAgentsMd.toString(), aiIgnore.first,
         ).joinToString("\u0000")
         cached?.let { (cachedKey, cachedPolicy) -> if (cachedKey == key) return cachedPolicy }
-        val policy = buildPolicy(base, forUserRulesFile = false)
+        val policy = buildPolicy(base, forUserRulesFile = false, aiIgnore.second)
         cached = key to policy
         return policy
+    }
+
+    /**
+     * Muster aus `<Projekt>/.aiignore` (gitignore-Syntax, kompatibel zum JetBrains AI Assistant) als eigene
+     * Deny-Ebene. Sie kann nur zusätzlich sperren – ein `!` darin hebt keine Sperre anderer Ebenen auf.
+     * Gelesen wird der Stand im Editor (auch ungespeichert), damit neue Sperren sofort greifen.
+     * Der Stempel kommt aus dem VFS (ohne Plattenzugriff), der Inhalt wird nur bei Änderung neu gelesen.
+     */
+    private fun aiIgnore(base: String): Pair<String, List<String>> {
+        val vf = try {
+            LocalFileSystem.getInstance().findFileByNioFile(Path.of(base, AI_IGNORE))
+        } catch (_: InvalidPathException) {
+            null
+        }
+        if (vf == null || !vf.isValid || vf.isDirectory) return "" to emptyList()
+        val doc = com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getCachedDocument(vf)
+        val stamp = "${vf.modificationStamp}/${vf.length}/${doc?.modificationStamp}"
+        aiIgnoreCache.let { if (it.first == stamp) return it }
+        val text = try {
+            when {
+                doc != null -> doc.immutableCharSequence.toString()
+                vf.length > MAX_AI_IGNORE_BYTES -> ""
+                else -> com.intellij.openapi.vfs.VfsUtilCore.loadText(vf)
+            }
+        } catch (_: Exception) {
+            ""
+        }
+        val result = stamp to text.take(MAX_AI_IGNORE_BYTES).toPatternList()
+        aiIgnoreCache = result
+        return result
     }
 
     /**
@@ -44,19 +79,20 @@ class ProjectSandbox(private val project: Project) {
      */
     fun resolveRulesFileForUser(input: String): Path {
         val base = project.basePath ?: throw AccessDeniedException("Projekt hat keinen Basisordner.")
-        return buildPolicy(base, forUserRulesFile = true).resolveForWrite(input)
+        return buildPolicy(base, forUserRulesFile = true, aiIgnore(base).second).resolveForWrite(input)
     }
 
-    private fun buildPolicy(base: String, forUserRulesFile: Boolean): PathPolicy {
+    private fun buildPolicy(base: String, forUserRulesFile: Boolean, aiIgnorePatterns: List<String>): PathPolicy {
         val app = AssistantSettings.get()
         val proj = ProjectAssistantSettings.get(project)
-        // Ebenen getrennt auswerten (firmenweit, global, Projekt): gesperrt, sobald eine Ebene sperrt.
+        // Ebenen getrennt auswerten (firmenweit, global, Projekt, .aiignore): gesperrt, sobald eine Ebene sperrt.
         // Ein `!` wirkt nur innerhalb der eigenen Ebene – die über das Repository teilbaren
         // Projekt-Muster können so weder globale noch firmenweite Sperren aufheben.
         val deny = GlobRules.layered(
             ManagedPolicy.DENY_PATTERNS,
             app.denyPatterns.orEmpty().toPatternList(),
             proj.denyPatterns.orEmpty().toPatternList(),
+            aiIgnorePatterns,
         )
         val managedWriteDeny = if (forUserRulesFile) {
             ManagedPolicy.WRITE_DENY_PATTERNS - ManagedPolicy.RULES_WRITE_DENY_PATTERNS.toSet()
@@ -112,6 +148,10 @@ class ProjectSandbox(private val project: Project) {
     }
 
     companion object {
+        /** Ausschlussdatei im Projekt-Root (wie beim JetBrains AI Assistant). */
+        const val AI_IGNORE = ".aiignore"
+        private const val MAX_AI_IGNORE_BYTES = 64 * 1024
+
         fun get(project: Project): ProjectSandbox = project.service()
 
         /**

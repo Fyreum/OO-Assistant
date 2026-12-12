@@ -3,7 +3,15 @@ package oo.assistant.chat
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.application.smartReadAction
 import com.intellij.openapi.project.Project
+import kotlinx.serialization.json.JsonObject
 import oo.assistant.agent.Prompts
+import oo.assistant.agent.RuleInjection
+import oo.assistant.agent.RulesLoader
+import oo.assistant.agent.ScopedRule
+import oo.assistant.changes.ChangeTracker
+import oo.assistant.tools.ReadCache
+import oo.assistant.tools.ToolContext
+import oo.assistant.tools.ToolRegistry
 import oo.assistant.sandbox.AccessDeniedException
 import oo.assistant.sandbox.ProjectSandbox
 import oo.assistant.sandbox.ToolInputException
@@ -35,17 +43,26 @@ object ContextComposer {
         attachments: List<AttachmentRef>,
         editor: EditorContext?,
         previousAttachments: List<AttachmentRef>,
+        /** Eingeschränkte Projektregeln (Dateimuster/manuell) – `null` = keine. */
+        rules: List<ScopedRule> = emptyList(),
+        /** Bereits im gesendeten Verlauf enthaltene Regeln (werden nicht erneut angehängt). */
+        injectedRules: Set<String> = emptySet(),
     ): Composed {
         val sandbox = ProjectSandbox.get(project)
         val settings = AssistantSettings.get()
         val warnings = mutableListOf<String>()
         val frozen = mutableListOf<AttachmentRef>()
+        /** Pfade im Kontext dieser Nachricht – für Regeln mit Dateimuster. */
+        val contextPaths = LinkedHashSet<String>()
+        /** Ausdrücklich angeforderte Regeln (#rule:name). */
+        val requestedRules = mutableListOf<ScopedRule>()
         val sb = StringBuilder("<context>\nmode: ").append(Prompts.modeInstruction(mode)).append('\n')
 
         if (editor?.file != null) {
             try {
                 val file = sandbox.findForRead(editor.file)
                 val rel = sandbox.relativePath(file)
+                contextPaths += rel
                 sb.append("active_editor: ").append(rel)
                 editor.caretLine?.let { sb.append(" (caret line ").append(it).append(')') }
                 sb.append('\n')
@@ -73,6 +90,33 @@ object ContextComposer {
         if (attachments.isNotEmpty()) {
             sb.append("attachments:\n")
             for (ref in attachments) {
+                val special = ref.special
+                if (special != null) {
+                    when (special.kind) {
+                        SpecialKind.LOCAL_CHANGES -> {
+                            sb.append(renderLocalChanges(project))
+                            frozen += ref.copy(contentHash = null)
+                        }
+                        SpecialKind.RULE -> {
+                            val rule = rules.firstOrNull { it.name.equals(special.name, ignoreCase = true) }
+                            if (rule == null) {
+                                warnings += "Regel '${special.name}' nicht gefunden (Ordner ${RulesLoader.RULES_DIR})."
+                            } else {
+                                requestedRules += rule
+                                frozen += ref.copy(contentHash = null)
+                            }
+                        }
+                    }
+                    continue
+                }
+                val image = ref.image
+                if (image != null) {
+                    // Das Bild selbst geht als eigener Inhaltsteil mit dieser Nachricht (PromptBuilder)
+                    sb.append("--- image attached by the user: ").append(image.label.replace(Regex("[\\r\\n]+"), " ").take(120))
+                        .append(" (included with this message) ---\n")
+                    frozen += ref.copy(contentHash = null)
+                    continue
+                }
                 val snippet = ref.chat
                 if (snippet != null) {
                     sb.append(renderChatSnippet(ref, snippet))
@@ -82,6 +126,7 @@ object ContextComposer {
                 try {
                     val file = sandbox.findForRead(ref.path)
                     val rel = sandbox.relativePath(file)
+                    contextPaths += rel
                     if (file.isDirectory) {
                         // Projekt-Root ("Projektstruktur"): zwei Ebenen, sonst nur der Ordnerinhalt
                         val depth = if (rel.isEmpty()) 2 else 1
@@ -154,24 +199,66 @@ object ContextComposer {
             sb.append("notes: These previously attached files changed since they were attached (re-read if relevant): ")
                 .append(changed.sorted().joinToString(", ")).append('\n')
         }
+        // Projektregeln: ausdrücklich angeforderte und solche, deren Dateimuster auf den Kontext passen
+        val alreadySent = injectedRules.map { it.lowercase() }.toSet()
+        val applicable = (requestedRules + RuleInjection.matching(rules, contextPaths, alreadySent))
+            .distinctBy { it.name.lowercase() }
+            .filter { it.name.lowercase() !in alreadySent || it in requestedRules }
+        if (applicable.isNotEmpty()) {
+            sb.append("project_rules (additional project rules for this request - follow them):\n")
+                .append(RuleInjection.renderAll(applicable))
+        }
         sb.append("</context>\n\n").append(userText.trim())
         return Composed(sb.toString(), frozen, warnings)
     }
 
-    /** Im Chat markierter Text: wörtlich (gekürzt), mit Herkunft – keine Datei, daher ohne Hash. */
+    /** Uncommitted Diff über das VCS-Tool (nur, wenn das VCS-Modul der IDE aktiv ist). */
+    private suspend fun renderLocalChanges(project: Project): String {
+        val tool = ToolRegistry.tools(project).firstOrNull { it.name == "vcs_diff" }
+            ?: return "--- local changes: not available (no VCS support in this IDE) ---\n"
+        val ctx = ToolContext(
+            project = project, sandbox = ProjectSandbox.get(project), changes = ChangeTracker.get(project), runId = 0,
+            conversationId = "", settings = AssistantSettings.get(), readCache = ReadCache(), callNumber = 0,
+            confirm = { false },
+        )
+        val result = try {
+            tool.execute(ctx, JsonObject(emptyMap()))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return "--- local changes: could not be read (${e.message ?: e.javaClass.simpleName}) ---\n"
+        }
+        return "--- local changes (uncommitted diff of the working copy) ---\n" + result.text.trimEnd() + "\n--- end of local changes ---\n"
+    }
+
+    /** Text ohne Datei (Chat-Markierung, Konsole, Codeblock): wörtlich (gekürzt), mit Herkunft – ohne Hash. */
     internal fun renderChatSnippet(ref: AttachmentRef, snippet: ChatSnippet): String {
         val text = snippet.text.trimEnd()
-        val cut = text.length > MAX_CHAT_SNIPPET_CHARS
-        val body = if (cut) text.take(MAX_CHAT_SNIPPET_CHARS) else text
+        val limit = if (snippet.origin == SnippetOrigin.DIFF) MAX_DIFF_CHARS else MAX_CHAT_SNIPPET_CHARS
+        val cut = text.length > limit
+        // Konsolen: das Ende ist meist relevanter (Exception, Exit-Code) als der Anfang
+        val body = when {
+            !cut -> text
+            snippet.origin == SnippetOrigin.CONSOLE -> text.takeLast(limit)
+            else -> text.take(limit)
+        }
         val lines = ref.lineRange?.let { " lines $it" } ?: ""
         val title = snippet.title.replace(Regex("[\\r\\n]+"), " ").take(120)
+        val (head, end) = when (snippet.origin) {
+            SnippetOrigin.CHAT -> "selected by the user in this chat (\"$title\"$lines" to "end of chat selection"
+            SnippetOrigin.CONSOLE -> "console output of \"$title\" (selected by the user$lines" to "end of console output"
+            SnippetOrigin.CODE_BLOCK -> "code block from an earlier answer, chosen by the user (language: $title" to "end of code block"
+            SnippetOrigin.DIFF -> "version control changes: $title (attached by the user" to "end of changes"
+        }
         return buildString {
-            append("--- selected by the user in this chat (\"").append(title).append("\"").append(lines)
-            if (cut) append(", truncated")
+            append("--- ").append(head)
+            if (cut) append(if (snippet.origin == SnippetOrigin.CONSOLE) ", truncated: last part only" else ", truncated")
             append(") ---\n").append(body).append('\n')
-            append("--- end of chat selection ---\n")
+            append("--- ").append(end).append(" ---\n")
         }
     }
 
     private const val MAX_CHAT_SNIPPET_CHARS = 20_000
+    /** Diffs sammelt [oo.assistant.vcs.DiffCollector] bereits gekürzt (≈ 60.000 Zeichen plus Dateiliste). */
+    private const val MAX_DIFF_CHARS = 80_000
 }

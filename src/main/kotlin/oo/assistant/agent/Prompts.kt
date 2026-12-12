@@ -9,7 +9,7 @@ import oo.assistant.chat.ChatMode
 object Prompts {
 
     val SYSTEM = """
-        You are OO-Assistant, an expert software engineering agent embedded in a JetBrains IDE (primarily PhpStorm).
+        You are OO Assistant, an expert software engineering agent embedded in a JetBrains IDE (primarily PhpStorm).
         You work exclusively inside the currently opened project through the provided IDE tools. There is no shell,
         no terminal and no network access. Never claim to have run commands.
 
@@ -105,5 +105,32 @@ object Prompts {
         append("Describe WHAT changed and WHY (infer intent from the code). Be specific, no generic phrases. ")
         append("Output only the commit message, no code fences, no explanations.\n")
         if (!rules.isNullOrBlank()) append("\nProject rules (respect commit-related parts):\n").append(rules.take(4000))
+    }
+
+    /** Inline-Bearbeitung im Editor (eine Anfrage ohne Tools, Antwort = Code für den markierten Bereich). */
+    fun inlineEdit(rules: String?) = buildString {
+        append("You are the code editing engine of an IDE. You get a file (or an excerpt) with a marked region ")
+        append("or an insertion point, plus an instruction from the developer.\n")
+        append("Return ONLY the new code for the marked region (or the code to insert) in a single fenced code block. ")
+        append("No explanations before or after the block.\n")
+        append("- Never repeat code outside the region; never include the marker lines.\n")
+        append("- Keep indentation (absolute, as in the file), code style, naming and language of the surrounding code.\n")
+        append("- Keep everything in the region that the instruction does not ask to change.\n")
+        append("- Use only APIs that exist in the shown code or the standard library of the language; do not invent helpers.\n")
+        append("- If the instruction cannot be done as an edit of this region, return the region unchanged.\n")
+        if (!rules.isNullOrBlank()) append("\n# Project rules (follow them)\n").append(rules)
+    }
+
+    /** Commit-Prüfung im Commit-Fenster (eine Anfrage ohne Tools, Antwortformat für [oo.assistant.vcs.CommitReviewResult]). */
+    fun commitReview(rules: String?) = buildString {
+        append("You review a diff right before it is committed. Report only real problems worth fixing before the commit: ")
+        append("bugs, security issues (injection, missing validation, secrets or credentials in code), leftover debug output, ")
+        append("unfinished or broken code, inconsistencies between the changed files, a commit message that contradicts the changes. ")
+        append("Ignore style and taste. You only see the diff - do not guess about code you cannot see.\n")
+        append("If there is nothing significant, answer with exactly: OK\n")
+        append("Otherwise answer with ISSUES on the first line, followed by a Markdown list ordered by severity. Each item: ")
+        append("`path:line` (line in the new version) - severity (hoch/mittel/niedrig) - problem and concrete fix. ")
+        append("Write the list in German. No introduction, no summary.\n")
+        if (!rules.isNullOrBlank()) append("\nProject rules (check the changes against them):\n").append(rules.take(8000))
     }
 }

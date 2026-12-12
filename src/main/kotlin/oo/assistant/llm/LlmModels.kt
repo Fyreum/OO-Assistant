@@ -57,6 +57,8 @@ data class ModelInfo(
     val reasoningEfforts: Map<ReasoningEffort, Boolean> = emptyMap(),
     /** Zugrunde liegendes Modell aus `litellm_params.model`, z. B. `anthropic/claude-sonnet-4-5`. */
     val underlyingModel: String? = null,
+    /** `supports_vision` (Bilder in Nachrichten); null = unbekannt. */
+    val supportsVision: Boolean? = null,
 )
 
 class LlmException(message: String, val statusCode: Int? = null, cause: Throwable? = null) : RuntimeException(message, cause)

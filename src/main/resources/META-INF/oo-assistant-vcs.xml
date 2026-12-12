@@ -2,9 +2,24 @@
     <extensions defaultExtensionNs="oo.assistant">
         <toolProvider implementation="oo.assistant.vcs.VcsToolsProvider"/>
     </extensions>
+    <extensions defaultExtensionNs="com.intellij">
+        <checkinHandlerFactory implementation="oo.assistant.vcs.CommitReviewCheckFactory"/>
+    </extensions>
     <actions>
         <action id="OOAssistant.GenerateCommitMessage" class="oo.assistant.vcs.GenerateCommitMessageAction">
             <add-to-group group-id="Vcs.MessageActionGroup" anchor="first"/>
         </action>
+        <action id="OOAssistant.ReviewChanges" class="oo.assistant.vcs.ReviewChangesAction">
+            <add-to-group group-id="Vcs.MessageActionGroup" anchor="after" relative-to-action="OOAssistant.GenerateCommitMessage"/>
+            <add-to-group group-id="ChangesViewPopupMenuShared" anchor="last"/>
+        </action>
+        <group id="OOAssistant.VcsLogGroup" text="OO Assistant" popup="true" icon="/icons/ooAssistant.svg">
+            <add-to-group group-id="Vcs.Log.ContextMenu" anchor="last"/>
+            <action id="OOAssistant.ExplainCommits" class="oo.assistant.vcs.ExplainCommitsAction" text="Commits erklären"
+                    description="Markierte Commits (Messages und Diffs) im Ask-Modus erklären lassen"/>
+            <action id="OOAssistant.PrDescriptionFromCommits" class="oo.assistant.vcs.PrDescriptionFromCommitsAction"
+                    text="PR-Beschreibung aus Auswahl erzeugen"
+                    description="Pull-Request-Beschreibung aus den markierten Commits erzeugen"/>
+        </group>
     </actions>
 </idea-plugin>

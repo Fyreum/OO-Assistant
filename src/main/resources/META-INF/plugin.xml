@@ -1,14 +1,17 @@
 <idea-plugin>
     <id>oo.assistant</id>
-    <name>OO-Assistant</name>
+    <name>OO Assistant</name>
     <vendor>Intern</vendor>
     <description><![CDATA[Internal AI coding assistant for JetBrains IDEs (PhpStorm) using an internal LiteLLM proxy.<br>
         Firmeninterner KI-Assistent für JetBrains IDEs (primär PhpStorm).
         <ul>
           <li>Chat mit Streaming, Markdown und Code-Blöcken</li>
           <li>Modi Ask / Plan / Code mit IDE-Tools (Index-Suche, PSI, Refactorings) – ohne Terminal</li>
+          <li>Inline-Bearbeitung im Editor (Strg+\), Editor-Aktionen (Erklären, Probleme finden, Refactoring, Doku, Tests), „Mit OO Assistant beheben“ per Alt+Enter</li>
+          <li>Slash-Befehle und eigene Prompts, Konsolenausgabe analysieren, Codeblöcke übernehmen</li>
           <li>Review aller Agent-Änderungen als Diff (Datei- und Abschnittsweise)</li>
-          <li>Commit-Messages aus dem Diff, Projektregeln, Chat-Verlauf pro Projekt</li>
+          <li>Commit-Messages, Prüfung vor dem Commit, Commits erklären, PR-Beschreibungen</li>
+          <li>Bilder (Screenshots) als Anhang, Projektregeln, Chat-Verlauf pro Projekt</li>
           <li>LLM-Zugriff ausschließlich über den internen LiteLLM-Proxy</li>
         </ul>
     ]]></description>
@@ -17,38 +20,69 @@
     <depends>com.intellij.modules.lang</depends>
     <depends optional="true" config-file="oo-assistant-php.xml">com.jetbrains.php</depends>
     <depends optional="true" config-file="oo-assistant-vcs.xml">com.intellij.modules.vcs</depends>
+    <depends optional="true" config-file="oo-assistant-git.xml">Git4Idea</depends>
 
     <extensionPoints>
         <extensionPoint qualifiedName="oo.assistant.toolProvider" interface="oo.assistant.tools.AgentToolProvider" dynamic="true"/>
     </extensionPoints>
 
+    <extensions defaultExtensionNs="oo.assistant">
+        <toolProvider implementation="oo.assistant.mcp.McpToolsProvider"/>
+    </extensions>
+
     <extensions defaultExtensionNs="com.intellij">
-        <toolWindow id="OO-Assistant" anchor="right" secondary="false" icon="/icons/ooAssistant.svg"
+        <toolWindow id="OO Assistant" anchor="right" secondary="false" icon="/icons/ooAssistant.svg"
                     factoryClass="oo.assistant.ui.ChatToolWindowFactory"/>
-        <applicationConfigurable parentId="tools" id="oo.assistant.settings" displayName="OO-Assistant"
+        <applicationConfigurable parentId="tools" id="oo.assistant.settings" displayName="OO Assistant"
                                  instance="oo.assistant.settings.AssistantConfigurable"/>
         <projectConfigurable parentId="oo.assistant.settings" id="oo.assistant.project.settings" displayName="Projekt"
                              instance="oo.assistant.settings.ProjectAssistantConfigurable"/>
         <postStartupActivity implementation="oo.assistant.StartupActivity"/>
-        <notificationGroup id="OO-Assistant" displayType="BALLOON"/>
+        <notificationGroup id="OO Assistant" displayType="BALLOON"/>
+        <intentionAction>
+            <className>oo.assistant.ui.FixWithAssistantIntention</className>
+            <category>OO Assistant</category>
+            <skipBeforeAfter>true</skipBeforeAfter>
+        </intentionAction>
     </extensions>
 
     <actions>
-        <group id="OOAssistant.EditorGroup" text="OO-Assistant" popup="true" icon="/icons/ooAssistant.svg">
+        <group id="OOAssistant.EditorGroup" text="OO Assistant" popup="true" icon="/icons/ooAssistant.svg">
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <action id="OOAssistant.InlineEdit" class="oo.assistant.ui.InlineEditAction" text="Inline bearbeiten…"
+                    description="Anweisung am Cursor eingeben: markierte Zeilen umschreiben bzw. Code einfügen lassen (Ergebnis im Editor und im Review)">
+                <keyboard-shortcut keymap="$default" first-keystroke="ctrl BACK_SLASH"/>
+            </action>
+            <separator/>
             <action id="OOAssistant.AddToChat" class="oo.assistant.ui.AddToChatAction" text="Zum Chat hinzufügen"
-                    description="Datei oder Auswahl als Anhang in den OO-Assistant-Chat übernehmen">
+                    description="Datei oder Auswahl als Anhang in den OO Assistant-Chat übernehmen">
                 <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt shift A"/>
             </action>
-            <action id="OOAssistant.ExplainSelection" class="oo.assistant.ui.ExplainSelectionAction" text="Auswahl erklären"
-                    description="Markierten Code im Ask-Modus erklären lassen"/>
+            <action id="OOAssistant.ExplainSelection" class="oo.assistant.ui.ExplainSelectionAction" text="Code erklären"
+                    description="Markierten Code bzw. das Symbol am Cursor im Ask-Modus erklären lassen (/explain)"/>
+            <action id="OOAssistant.FindProblems" class="oo.assistant.ui.FindProblemsAction" text="Probleme finden"
+                    description="Markierten Code bzw. das Symbol am Cursor auf Fehler und Risiken prüfen (/review)"/>
+            <action id="OOAssistant.SuggestRefactoring" class="oo.assistant.ui.SuggestRefactoringAction" text="Refactoring vorschlagen"
+                    description="Refactorings für den markierten Code bzw. das Symbol am Cursor vorschlagen (/refactor)"/>
+            <separator/>
+            <action id="OOAssistant.GenerateDocs" class="oo.assistant.ui.GenerateDocsAction" text="Dokumentation erzeugen"
+                    description="Dokumentationskommentare für den markierten Code bzw. das Symbol am Cursor schreiben (/docs, Code-Modus)"/>
+            <action id="OOAssistant.GenerateTests" class="oo.assistant.ui.GenerateTestsAction" text="Tests erzeugen"
+                    description="Unit-Tests für den markierten Code bzw. das Symbol am Cursor schreiben (/tests, Code-Modus)"/>
         </group>
-        <action id="OOAssistant.AddToChat.ProjectView" class="oo.assistant.ui.AddToChatAction" text="Zum OO-Assistant-Chat hinzufügen"
+        <group id="OOAssistant.ConsoleGroup" text="OO Assistant" popup="true" icon="/icons/ooAssistant.svg">
+            <add-to-group group-id="ConsoleView.PopupMenu" anchor="last"/>
+            <action id="OOAssistant.AnalyzeConsole" class="oo.assistant.ui.AnalyzeConsoleAction" text="Ausgabe analysieren"
+                    description="Konsolenausgabe bzw. Markierung (z. B. Exception, Stacktrace) im Ask-Modus analysieren lassen"/>
+            <action id="OOAssistant.AddConsoleToChat" class="oo.assistant.ui.AddConsoleToChatAction" text="Zum Chat hinzufügen"
+                    description="Konsolenausgabe bzw. Markierung als Anhang in den Chat übernehmen"/>
+        </group>
+        <action id="OOAssistant.AddToChat.ProjectView" class="oo.assistant.ui.AddToChatAction" text="Zum OO Assistant-Chat hinzufügen"
                 icon="/icons/ooAssistant.svg">
             <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
             <add-to-group group-id="EditorTabPopupMenu" anchor="last"/>
         </action>
-        <action id="OOAssistant.OpenRules" class="oo.assistant.ui.OpenRulesFileAction" text="OO-Assistant: Projektregeln öffnen"
+        <action id="OOAssistant.OpenRules" class="oo.assistant.ui.OpenRulesFileAction" text="OO Assistant: Projektregeln öffnen"
                 description="Regeldatei des Projekts öffnen oder anlegen">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
         </action>

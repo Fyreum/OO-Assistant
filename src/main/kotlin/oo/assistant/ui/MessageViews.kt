@@ -92,7 +92,7 @@ class UserMessageView(
                 isOpaque = false
                 for (ref in attachments) {
                     add(attachmentChip(project, ref, surfaceLevel = 2,
-                        onClick = if (ref.isChatSnippet) null else ({ FileLinks.open(project, ref.path + (ref.startLine?.let { ":$it" } ?: "")) })))
+                        onClick = if (ref.chat != null || ref.special != null) null else ({ FileLinks.open(project, ref.path + (ref.startLine?.let { ":$it" } ?: "")) })))
                 }
             })
         }
@@ -407,6 +407,7 @@ class AssistantMessageView(
                     is MarkdownSegments.Text -> (existing.second as WrappingHtmlPane).setHtml(MarkdownHtml.toHtml(seg.markdown))
                     is MarkdownSegments.Code -> {
                         val view = existing.second as CodeBlockView
+                        view.pathHint = pathHint(segments, i)
                         if (view.language == seg.language) view.update(seg.code) else {
                             replaceFrom(i); continue
                         }
@@ -419,7 +420,7 @@ class AssistantMessageView(
             replaceFrom(i)
             val component: JComponent = when (seg) {
                 is MarkdownSegments.Text -> WrappingHtmlPane { FileLinks.open(project, it) }.also { it.setHtml(MarkdownHtml.toHtml(seg.markdown)) }
-                is MarkdownSegments.Code -> CodeBlockView(project, seg.language, seg.code)
+                is MarkdownSegments.Code -> CodeBlockView(project, seg.language, seg.code, pathHint(segments, i))
             }
             segmentPanel.add(component)
             segmentViews += seg to component
@@ -428,6 +429,12 @@ class AssistantMessageView(
         replaceFrom(segments.size)
         segmentPanel.revalidate()
         segmentPanel.repaint()
+    }
+
+    /** Zieldatei eines Codeblocks: aus der Info-Zeile, sonst aus dem Text direkt davor. */
+    private fun pathHint(segments: List<MarkdownSegments.Segment>, index: Int): String? {
+        val code = segments[index] as? MarkdownSegments.Code ?: return null
+        return code.pathHint ?: (segments.getOrNull(index - 1) as? MarkdownSegments.Text)?.let { CodeBlockHints.fromText(it.markdown) }
     }
 
     private fun replaceFrom(index: Int) {

@@ -62,7 +62,7 @@ internal object FileWrites {
         return withContext(Dispatchers.EDT) {
             var created: VirtualFile? = null
             WriteCommandAction.writeCommandAction(ctx.project)
-                .withName("OO-Assistant: Datei erstellen")
+                .withName("OO Assistant: Datei erstellen")
                 .withGroupId("oo-assistant-run-${ctx.runId}")
                 .run<java.io.IOException> {
                     val parent = VfsUtil.createDirectoryIfMissing(path.parent.toString().replace('\\', '/'))
@@ -156,7 +156,7 @@ class EditFileTool : AgentTool {
         } ?: throw ToolInputException("Parameter 'edits' fehlt.")
         val old = FileWrites.readText(file)
         val outcome = TextEdits.apply(old, edits)
-        FileWrites.replaceContent(ctx, file, old, outcome.text, "OO-Assistant: ${file.name} bearbeiten")
+        FileWrites.replaceContent(ctx, file, old, outcome.text, "OO Assistant: ${file.name} bearbeiten")
         val rel = ctx.sandbox.relativePath(file)
         val text = buildString {
             append("OK: $rel – ${outcome.replacements} Ersetzung(en).")
@@ -205,7 +205,7 @@ class ReplaceSymbolTool : AgentTool {
         }
         val replacement = newCode.trimEnd('\n')
         val newText = old.substring(0, range.first) + replacement + old.substring(range.last + 1)
-        FileWrites.replaceContent(ctx, file, old, newText, "OO-Assistant: $symbol ersetzen")
+        FileWrites.replaceContent(ctx, file, old, newText, "OO Assistant: $symbol ersetzen")
         val text = "OK: $symbol in ${ctx.sandbox.relativePath(file)} ersetzt." +
             FileWrites.lineShiftNote(old, newText, range.first) + "\n" +
             FileWrites.snippet(newText, range.first, range.first + replacement.length, context = 2)
@@ -264,7 +264,7 @@ class InsertCodeTool : AgentTool {
         if (offset == old.length && old.isNotEmpty() && !old.endsWith("\n")) insert = "\n" + insert
         if (anchor == "after_symbol" || anchor == "before_symbol") insert = if (anchor == "after_symbol") "\n" + insert else insert + "\n"
         val newText = old.substring(0, offset) + insert + old.substring(offset)
-        FileWrites.replaceContent(ctx, file, old, newText, "OO-Assistant: Code einfügen")
+        FileWrites.replaceContent(ctx, file, old, newText, "OO Assistant: Code einfügen")
         val text = "OK: ${insert.count { it == '\n' }} Zeile(n) in ${ctx.sandbox.relativePath(file)} eingefügt." +
             FileWrites.lineShiftNote(old, newText, offset) + "\n" + FileWrites.snippet(newText, offset, offset + insert.length, context = 2)
         return ToolResult(text, summary = "eingefügt")
@@ -299,7 +299,7 @@ class WriteFileTool : AgentTool {
         if (lines > ctx.settings.largeFileLineThreshold) {
             throw ToolInputException("$rel hat $lines Zeilen – vollständiges Überschreiben großer Dateien ist gesperrt. edit_file, replace_symbol oder insert_code nutzen.")
         }
-        FileWrites.replaceContent(ctx, existing, old, content, "OO-Assistant: $rel schreiben")
+        FileWrites.replaceContent(ctx, existing, old, content, "OO Assistant: $rel schreiben")
         return ToolResult("OK: $rel überschrieben (${content.count { it == '\n' } + 1} Zeilen).", summary = "überschrieben")
     }
 }
@@ -324,7 +324,7 @@ class DeleteFileTool : AgentTool {
         }
         ctx.changes.beforeChange(rel, content, ctx.runId, ctx.conversationId)
         withContext(Dispatchers.EDT) {
-            WriteCommandAction.writeCommandAction(ctx.project).withName("OO-Assistant: $rel löschen")
+            WriteCommandAction.writeCommandAction(ctx.project).withName("OO Assistant: $rel löschen")
                 .withGroupId("oo-assistant-run-${ctx.runId}")
                 .run<java.io.IOException> { file.delete(this) }
         }
@@ -360,7 +360,7 @@ class MoveFileTool : AgentTool {
         ctx.changes.beforeChange(toRel, null, ctx.runId, ctx.conversationId)
         withContext(Dispatchers.EDT) {
             FileDocumentManager.getInstance().getDocument(file)?.let { FileDocumentManager.getInstance().saveDocument(it) }
-            WriteCommandAction.writeCommandAction(ctx.project).withName("OO-Assistant: $fromRel verschieben")
+            WriteCommandAction.writeCommandAction(ctx.project).withName("OO Assistant: $fromRel verschieben")
                 .withGroupId("oo-assistant-run-${ctx.runId}")
                 .run<java.io.IOException> {
                     val parent = VfsUtil.createDirectoryIfMissing(target.parent.toString().replace('\\', '/'))
@@ -399,7 +399,7 @@ class ReformatCodeTool : AgentTool {
             val psi = PsiDocumentManager.getInstance(ctx.project).getPsiFile(doc) ?: throw ToolInputException("Keine PSI für $rel.")
             val start = startLine?.let { doc.getLineStartOffset((it - 1).coerceIn(0, doc.lineCount - 1)) } ?: 0
             val end = endLine?.let { doc.getLineEndOffset((it - 1).coerceIn(0, doc.lineCount - 1)) } ?: doc.textLength
-            WriteCommandAction.writeCommandAction(ctx.project, psi).withName("OO-Assistant: $rel formatieren")
+            WriteCommandAction.writeCommandAction(ctx.project, psi).withName("OO Assistant: $rel formatieren")
                 .withGroupId("oo-assistant-run-${ctx.runId}")
                 .run<RuntimeException> {
                     PsiDocumentManager.getInstance(ctx.project).commitDocument(doc)

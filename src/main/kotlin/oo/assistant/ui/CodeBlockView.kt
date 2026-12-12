@@ -9,7 +9,16 @@ import com.intellij.openapi.fileTypes.FileType
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.fileChooser.FileChooser
+import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VfsUtil
+import oo.assistant.chat.ChatService
+import oo.assistant.sandbox.ProjectSandbox
 import com.intellij.ui.EditorTextField
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.JBUI
@@ -23,9 +32,18 @@ import javax.swing.JPanel
 import javax.swing.SwingUtilities
 import kotlin.math.roundToInt
 
-/** Code-Block mit IDE-Syntax-Highlighting, Kopieren und Einfügen an Cursor. */
-class CodeBlockView(private val project: Project, language: String, code: String) :
-    RoundedPanel(BorderLayout(), ChatTheme.RADIUS, ChatTheme.codeBackground, ChatTheme.cardBorder) {
+/**
+ * Code-Block mit IDE-Syntax-Highlighting, Kopieren, Einfügen an Cursor und – in Antworten des Assistenten –
+ * „Anwenden“ (Agent arbeitet den Block in eine Datei ein, Ergebnis im Review) bzw. „Als neue Datei anlegen“.
+ */
+class CodeBlockView(
+    private val project: Project,
+    language: String,
+    code: String,
+    /** Vermutete Zieldatei (aus Info-Zeile bzw. Text davor); nur Vorschlag. */
+    var pathHint: String? = null,
+    private val applicable: Boolean = true,
+) : RoundedPanel(BorderLayout(), ChatTheme.RADIUS, ChatTheme.codeBackground, ChatTheme.cardBorder) {
 
     var language: String = language
         private set
@@ -105,6 +123,11 @@ class CodeBlockView(private val project: Project, language: String, code: String
                     CopyPasteManager.getInstance().setContents(StringSelection(this@CodeBlockView.code))
                 })
                 add(iconButton(AllIcons.Actions.MenuPaste, "An Cursor einfügen", surface = 1) { insertAtCaret() })
+                if (applicable) {
+                    lateinit var apply: FlatButton
+                    apply = iconButton(AllIcons.Actions.Diff, "In Datei übernehmen…", surface = 1) { showApplyMenu(apply) }
+                    add(apply)
+                }
             }
             add(actions, BorderLayout.EAST)
         }
@@ -175,11 +198,105 @@ class CodeBlockView(private val project: Project, language: String, code: String
     private fun insertAtCaret() {
         val editor = FileEditorManager.getInstance(project).selectedTextEditor ?: return
         if (!editor.document.isWritable) return
-        WriteCommandAction.writeCommandAction(project).withName("OO-Assistant: Code einfügen").run<RuntimeException> {
+        WriteCommandAction.writeCommandAction(project).withName("OO Assistant: Code einfügen").run<RuntimeException> {
             val caret = editor.caretModel.primaryCaret
             if (caret.hasSelection()) editor.document.replaceString(caret.selectionStart, caret.selectionEnd, code)
             else editor.document.insertString(caret.offset, code)
         }
+    }
+
+    // ------------------------------------------------------------------ Anwenden
+
+    private sealed interface ApplyTarget {
+        val text: String
+        data class Into(val path: String, override val text: String) : ApplyTarget
+        data object Choose : ApplyTarget { override val text = "Andere Datei wählen…" }
+        data object LetAgentDecide : ApplyTarget { override val text = "Zieldatei vom Agenten bestimmen lassen" }
+        data class NewFile(val suggestion: String?) : ApplyTarget { override val text = "Als neue Datei anlegen…" }
+    }
+
+    private fun showApplyMenu(anchor: java.awt.Component) {
+        val sandbox = ProjectSandbox.get(project)
+        val hint = pathHint
+        val hintExists = hint != null && runCatching { sandbox.findForRead(hint).let { !it.isDirectory } }.getOrDefault(false)
+        val active = FileEditorManager.getInstance(project).selectedEditor?.file
+            ?.takeIf { it.isValid && !it.isDirectory && it.isInLocalFileSystem && sandbox.isReadAllowed(it) }
+            ?.let { sandbox.relativePath(it) }
+        val targets = buildList<ApplyTarget> {
+            if (hint != null && hintExists) add(ApplyTarget.Into(hint, "In $hint übernehmen"))
+            if (active != null && active != hint) add(ApplyTarget.Into(active, "In aktive Datei ${active.substringAfterLast('/')} übernehmen"))
+            add(ApplyTarget.Choose)
+            add(ApplyTarget.LetAgentDecide)
+            add(ApplyTarget.NewFile(hint?.takeIf { !hintExists }))
+        }
+        JBPopupFactory.getInstance().createPopupChooserBuilder(targets)
+            .setRenderer(com.intellij.ui.dsl.listCellRenderer.textListCellRenderer<ApplyTarget> { noHtml(it.text) })
+            .setItemChosenCallback { target ->
+                when (target) {
+                    is ApplyTarget.Into -> apply(target.path)
+                    ApplyTarget.Choose -> chooseTarget()?.let { apply(it) }
+                    ApplyTarget.LetAgentDecide -> apply(null)
+                    is ApplyTarget.NewFile -> createFile(target.suggestion)
+                }
+            }
+            .createPopup()
+            .showUnderneathOf(anchor)
+    }
+
+    /** Agent (Code-Modus) arbeitet den Block ein; die Änderung erscheint im Review. */
+    private fun apply(path: String?) {
+        val service = ChatService.get(project)
+        if (service.isRunning) {
+            CodeCommandAction.notify(project, "OO Assistant arbeitet noch – bitte warten oder den laufenden Auftrag abbrechen.")
+            return
+        }
+        if (!service.applyCodeBlock(code, language, path)) {
+            CodeCommandAction.notify(project, "Der Codeblock konnte nicht übernommen werden (Modell gewählt?).")
+        }
+    }
+
+    private fun chooseTarget(): String? {
+        val sandbox = ProjectSandbox.get(project)
+        val base = project.basePath?.let { LocalFileSystem.getInstance().findFileByPath(it) }
+        val file = FileChooser.chooseFile(FileChooserDescriptorFactory.singleFile().withTitle("Zieldatei wählen"), project, base) ?: return null
+        if (!sandbox.isReadAllowed(file)) {
+            Messages.showErrorDialog(project, "${file.name} liegt außerhalb des Projekts oder ist gesperrt.", "OO Assistant")
+            return null
+        }
+        return sandbox.relativePath(file)
+    }
+
+    /**
+     * Vom Nutzer ausgelöst: legt die Datei direkt mit dem Inhalt des Blocks an (ohne Modell) und öffnet sie.
+     * Es gelten dieselben Sperren wie für den Agenten (Deny-/Schreibschutz-Listen, nur im Projekt).
+     */
+    private fun createFile(suggestion: String?) {
+        val sandbox = ProjectSandbox.get(project)
+        val rel = Messages.showInputDialog(project, "Pfad relativ zum Projektordner:", "Als neue Datei anlegen", null, suggestion.orEmpty(), null)
+            ?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val path = try {
+            sandbox.resolveForWrite(rel)
+        } catch (e: RuntimeException) {
+            Messages.showErrorDialog(project, "'$rel' kann nicht angelegt werden:\n${e.message}", "OO Assistant")
+            return
+        }
+        if (java.nio.file.Files.exists(path)) {
+            Messages.showErrorDialog(project, "'$rel' existiert bereits. Nutze „In … übernehmen“, um den Block einzuarbeiten.", "OO Assistant")
+            return
+        }
+        var created: com.intellij.openapi.vfs.VirtualFile? = null
+        try {
+            WriteCommandAction.writeCommandAction(project).withName("OO Assistant: Datei anlegen").run<java.io.IOException> {
+                val dir = VfsUtil.createDirectoryIfMissing(path.parent.toString().replace('\\', '/')) ?: throw java.io.IOException("Ordner kann nicht angelegt werden.")
+                created = dir.createChildData(this, path.fileName.toString()).also {
+                    VfsUtil.saveText(it, if (code.endsWith("\n")) code else code + "\n")
+                }
+            }
+        } catch (e: java.io.IOException) {
+            Messages.showErrorDialog(project, "'$rel' konnte nicht angelegt werden:\n${e.message}", "OO Assistant")
+            return
+        }
+        created?.let { OpenFileDescriptor(project, it).navigate(true) }
     }
 
     companion object {
