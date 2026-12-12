@@ -129,8 +129,27 @@ class WrappingHtmlPane(private val onLink: (String) -> Unit = {}) : JEditorPane(
 }
 
 /** Caret, dessen Markierung beim Fokusverlust sichtbar bleibt (Aufheben übernimmt der Chat). */
-private class KeepSelectionCaret : javax.swing.text.DefaultCaret() {
+internal class KeepSelectionCaret : javax.swing.text.DefaultCaret() {
+    /** Nächstes Nachführen der Sichtbarkeit unterdrücken (Markierung wird von außen aufgehoben). */
+    private var quiet = false
+
     override fun setSelectionVisible(visible: Boolean) = super.setSelectionVisible(true)
+
+    /**
+     * Hebt die Markierung auf, ohne zum Caret zu scrollen. Sonst springt der Chat beim Markieren in einer
+     * anderen Nachricht zurück zur alten Markierung, wenn diese inzwischen aus dem Sichtbereich gescrollt wurde.
+     */
+    fun clearSelectionQuietly() {
+        if (dot == mark) return
+        quiet = true
+        dot = dot
+        // DefaultCaret führt die Sichtbarkeit per invokeLater nach – danach wieder normal verhalten
+        javax.swing.SwingUtilities.invokeLater { quiet = false }
+    }
+
+    override fun adjustVisibility(nloc: java.awt.Rectangle) {
+        if (!quiet) super.adjustVisibility(nloc)
+    }
 }
 
 /** Unsichtbare Ansicht ohne Ausdehnung (Ersatz für Bild-, Objekt- und Formular-Ansichten). */

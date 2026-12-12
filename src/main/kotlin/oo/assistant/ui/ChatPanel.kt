@@ -67,10 +67,26 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         border = JBUI.Borders.empty(ChatTheme.OUTER)
         background = ChatTheme.background
     }
+    /** Neuer Inhalt hält die Ansicht am Ende – nur solange der Nutzer nicht nach oben gescrollt hat. */
+    private var followBottom = true
+    /** Wir setzen die Scrollposition gerade selbst (kein Nutzer-Scrollen). */
+    private var autoScrolling = false
+    private var lastScrollValue = 0
+
     private val scroll = JBScrollPane(messages).apply {
         border = JBUI.Borders.empty()
         verticalScrollBar.unitIncrement = JBUI.scale(16)
         viewport.background = ChatTheme.background
+        // Nur echte Positionsänderungen werten (wachsender Inhalt ändert nur das Maximum, nicht den Wert):
+        // Wer nach oben scrollt, beendet das Mitscrollen; wer wieder ans Ende scrollt, aktiviert es erneut.
+        verticalScrollBar.model.addChangeListener {
+            val bar = verticalScrollBar
+            if (bar.value == lastScrollValue) return@addChangeListener
+            lastScrollValue = bar.value
+            if (!autoScrolling) followBottom = isAtBottom()
+        }
+        // Mausrad nach oben sofort werten – sonst holt ein Stream-Update die (ggf. animierte) Bewegung zurück
+        addMouseWheelListener { e -> if (e.preciseWheelRotation < 0) followBottom = false }
     }
     /** Titel kann vom Modell stammen – nie als HTML interpretieren. */
     private val titleLabel = plainLabel().apply { border = JBUI.Borders.emptyLeft(ChatTheme.OUTER) }
@@ -475,7 +491,11 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
     private fun clearSelectionIn(owner: java.awt.Component?) {
         when (owner) {
-            is javax.swing.text.JTextComponent -> owner.caret?.let { it.dot = it.dot }
+            is javax.swing.text.JTextComponent -> when (val caret = owner.caret) {
+                is KeepSelectionCaret -> caret.clearSelectionQuietly()
+                null -> {}
+                else -> caret.dot = caret.dot
+            }
             is com.intellij.openapi.editor.impl.EditorComponentImpl -> owner.editor.selectionModel.removeSelection()
         }
     }
@@ -634,7 +654,8 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 if (event.message.role == Role.ASSISTANT) flushStream()
                 render(event.message, live = true, index = event.index)
                 updateContinueButtons()
-                scrollToBottom()
+                // Eigene Nachricht: immer ans Ende springen und wieder mitscrollen
+                scrollToBottom(force = event.message.role == Role.USER)
             }
             AgentEvent.StreamStarted -> {
                 // Wiederholte Anfrage (z. B. nach Komprimierung): leere Ansicht des Fehlversuchs entfernen
@@ -694,23 +715,41 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private fun flushStream() {
         val text = pendingStreamText ?: return
         val view = streamingView ?: return
-        val atBottom = isAtBottom()
         view.setMarkdown(text)
         messages.revalidate()
-        if (atBottom) scrollToBottom(force = true)
+        scrollToBottom()
     }
+
+    /**
+     * Abstand zum unteren Ende, bis zu dem die Ansicht als „unten“ gilt und neuem Inhalt folgt.
+     * Bewusst kleiner als ein Mausrad-Schritt, damit schon ein Schritt nach oben das Mitscrollen beendet.
+     */
+    private val followThreshold get() = JBUI.scale(24)
 
     private fun isAtBottom(): Boolean {
         val bar = scroll.verticalScrollBar
-        return bar.value + bar.visibleAmount >= bar.maximum - JBUI.scale(60)
+        return bar.value + bar.visibleAmount >= bar.maximum - followThreshold
     }
 
+    /**
+     * Bei neuem Inhalt ans Ende scrollen – aber nur, solange der Nutzer unten steht ([followBottom]).
+     * [force] (neuer Chat, eigene Nachricht, Rückfrage) springt immer ans Ende und aktiviert das Mitscrollen wieder.
+     */
     private fun scrollToBottom(force: Boolean = false) {
-        if (!force && !isAtBottom()) return
+        if (force) followBottom = true
+        if (!followBottom) return
         SwingUtilities.invokeLater {
+            // Inzwischen weggescrollt: Position des Nutzers nicht überschreiben
+            if (!followBottom) return@invokeLater
             messages.validate()
             val bar = scroll.verticalScrollBar
-            bar.value = bar.maximum
+            autoScrolling = true
+            try {
+                bar.value = bar.maximum
+            } finally {
+                autoScrolling = false
+            }
+            lastScrollValue = bar.value
         }
     }
 
