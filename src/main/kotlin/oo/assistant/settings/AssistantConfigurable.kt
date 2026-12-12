@@ -131,8 +131,9 @@ class AssistantConfigurable : BoundConfigurable("OO-Assistant") {
 
     override fun apply() {
         super.apply()
-        AssistantSettings.fireChanged()
+        // Erst speichern: Listener (z. B. die Startansicht des Chats) lesen die Zugangsdaten aus dem Cache
         CredentialsStore.save(LiteLlmConnection(url.trim(), key.trim()))
+        AssistantSettings.fireChanged()
     }
 
     private fun testConnection() {

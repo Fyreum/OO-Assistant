@@ -346,7 +346,7 @@ object ContextManager {
                     append("USER").append(m.mode?.let { " (${it.label} mode)" }.orEmpty()).append(": ")
                     append(clip(m.display ?: m.content.orEmpty(), l.user))
                     val attachments = m.attachments.filter { !it.hidden }
-                    if (attachments.isNotEmpty()) append("\n[attached: ").append(attachments.joinToString(", ") { it.path }).append(']')
+                    if (attachments.isNotEmpty()) append("\n[attached: ").append(attachments.joinToString(", ") { if (it.isChatSnippet) "chat selection" else it.path + (it.lineRange?.let { r -> ":$r" } ?: "") }).append(']')
                     append("\n\n")
                 }
                 Role.ASSISTANT -> {

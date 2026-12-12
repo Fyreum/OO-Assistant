@@ -89,6 +89,8 @@ class WrappingHtmlPane(private val onLink: (String) -> Unit = {}) : JEditorPane(
         isEditable = false
         isOpaque = false
         border = JBUI.Borders.empty()
+        // Markierung bleibt sichtbar, während im Eingabefeld getippt wird (sie geht als Anhang mit)
+        caret = KeepSelectionCaret().also { it.blinkRate = caret?.blinkRate ?: 0 }
         putClientProperty(HONOR_DISPLAY_PROPERTIES, true)
         font = ChatTheme.font()
         addHyperlinkListener { e ->
@@ -124,6 +126,11 @@ class WrappingHtmlPane(private val onLink: (String) -> Unit = {}) : JEditorPane(
             if (tag != null && tag in BLOCKED_TAGS) EmptyView(element) else null
         }
     }
+}
+
+/** Caret, dessen Markierung beim Fokusverlust sichtbar bleibt (Aufheben übernimmt der Chat). */
+private class KeepSelectionCaret : javax.swing.text.DefaultCaret() {
+    override fun setSelectionVisible(visible: Boolean) = super.setSelectionVisible(true)
 }
 
 /** Unsichtbare Ansicht ohne Ausdehnung (Ersatz für Bild-, Objekt- und Formular-Ansichten). */

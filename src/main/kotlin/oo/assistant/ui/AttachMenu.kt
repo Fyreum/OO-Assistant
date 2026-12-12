@@ -150,13 +150,9 @@ class AttachMenu(
         }
         val editor = manager.selectedTextEditor
         val editorFile = editor?.virtualFile
-        if (editor != null && editorFile != null && editor.selectionModel.hasSelection() && sandbox.isReadAllowed(editorFile)) {
-            val doc = editor.document
-            val from = doc.getLineNumber(editor.selectionModel.selectionStart) + 1
-            val to = doc.getLineNumber(editor.selectionModel.selectionEnd) + 1
-            result += Action("Auswahl", AllIcons.Actions.Selectall, hint = "${editorFile.name}:$from–$to") {
-                onAttach(AttachmentRef(sandbox.relativePath(editorFile), from, to))
-            }
+        val selection = if (editor != null && editorFile != null && sandbox.isReadAllowed(editorFile)) selectionRef(editor, sandbox.relativePath(editorFile)) else null
+        if (selection != null && editorFile != null) {
+            result += Action("Auswahl", AllIcons.Actions.Selectall, hint = "${editorFile.name} ${selection.lineRange}") { onAttach(selection) }
         }
         result += Action("Dateien und Ordner", AllIcons.Nodes.Folder, submenu = true) { onChooseFile() }
         result += Action("Symbole", AllIcons.Json.Object, submenu = true) { onChooseSymbol() }

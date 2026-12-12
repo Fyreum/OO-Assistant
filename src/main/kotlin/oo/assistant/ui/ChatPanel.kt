@@ -78,7 +78,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         project,
         onSend = { send(null) },
         onStop = { service.stop() },
-        onModeChanged = { service.setMode(it) },
+        onModeChanged = { service.setMode(it); welcome?.setMode(it) },
         onModelChanged = { selectModel(it) },
         onReasoningChanged = { service.setReasoningEffort(it) },
         onEscape = { cancelEdit() },
@@ -114,6 +114,12 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     )
 
     private var editing: EditState? = null
+
+    /** Startansicht des leeren Chats (null, sobald der Chat Nachrichten hat). */
+    private var welcome: WelcomeView? = null
+
+    /** Verbindung, mit der die Modellliste zuletzt geladen wurde (neu laden, wenn sie sich ändert). */
+    private var modelsLoadedFor: oo.assistant.settings.LiteLlmConnection? = null
     private val userViews = HashMap<Int, UserMessageView>()
 
     private var streamingView: AssistantMessageView? = null
@@ -128,6 +134,23 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     /** Laufzustand laut letztem [AgentEvent.RunStateChanged] (der Job ist beim Ereignis evtl. noch aktiv). */
     private var running = service.isRunning
     private var reviewJob: Job? = null
+
+    /** Komponente mit der aktuellen Chat-Markierung (Textabschnitt oder Code-Block) und ihr Chat. */
+    private var chatSelectionOwner: java.awt.Component? = null
+    private var chatSelectionConversation: String? = null
+
+    private val chatInputListener = java.awt.event.AWTEventListener { e ->
+        val done = when (e) {
+            is java.awt.event.MouseEvent -> e.id == java.awt.event.MouseEvent.MOUSE_RELEASED && e.button == java.awt.event.MouseEvent.BUTTON1
+            is java.awt.event.KeyEvent -> e.id == java.awt.event.KeyEvent.KEY_RELEASED
+            else -> false
+        }
+        val source = e.source as? java.awt.Component
+        if (done && source != null && SwingUtilities.isDescendingFrom(source, messages)) {
+            // Erst nach der Verarbeitung durch die Komponente steht die Auswahl fest
+            SwingUtilities.invokeLater { updateChatSelection(source) }
+        }
+    }
 
     init {
         Disposer.register(parent, this)
@@ -147,6 +170,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
         titleLabel.font = ChatTheme.boldFont()
         composer.trackActiveFile(this)
+        java.awt.Toolkit.getDefaultToolkit().addAWTEventListener(chatInputListener, java.awt.AWTEvent.MOUSE_EVENT_MASK or java.awt.AWTEvent.KEY_EVENT_MASK)
         Disposer.register(this, composer.quota)
         service.addListener(this) { onEvent(it) }
         ApplicationManager.getApplication().messageBus.connect(this).subscribe(AssistantSettingsListener.TOPIC, AssistantSettingsListener {
@@ -155,6 +179,8 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             composer.quota.refresh()
             renderConversation()
             updateReviewBanner()
+            // Neu eingetragene Zugangsdaten: Modelle sofort laden
+            CredentialsStore.cachedOrNull()?.let { if (it.isComplete && it != modelsLoadedFor) loadModels() }
         })
         changes.addListener(this) { SwingUtilities.invokeLater { updateReviewBanner() } }
 
@@ -253,7 +279,9 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         if (override != null) cancelEdit()
         val edit = editing
         val text = override ?: composer.input.text
-        val attachments = service.pendingAttachments
+        // Markierungen in Editoren und im Chat gehen als eigene Anhänge mit
+        val selections = composer.selectionAttachments()
+        val attachments = service.pendingAttachments + selections
         if (text.isBlank() && attachments.isEmpty()) return
         if (edit == null) COMPACT_COMMAND.matchEntire(text.trim())?.let { match ->
             service.compact(match.groupValues[1].trim().ifBlank { null })
@@ -274,12 +302,20 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             // Den vor dem Bearbeiten begonnenen Entwurf wiederherstellen
             composer.input.text = edit.draft
             service.setAttachments(edit.draftAttachments)
+            selectionsSent(selections)
             return
         }
         // Nur bei Erfolg leeren – sonst (z. B. kein Modell gewählt) bleiben Text und Anhänge erhalten
         if (!service.send(text, attachments, editorContext)) return
         if (override == null) composer.input.text = ""
         service.clearAttachments()
+        selectionsSent(selections)
+    }
+
+    /** Gesendete Markierungen nicht erneut anbieten; die Markierung im Chat wird aufgehoben. */
+    private fun selectionsSent(sent: List<oo.assistant.chat.AttachmentRef>) {
+        if (sent.any { it.isChatSnippet }) clearChatSelection()
+        composer.consumeSelections(sent)
     }
 
     // ------------------------------------------------------------------ Bearbeiten / Fork
@@ -397,12 +433,51 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         val file = editor.virtualFile ?: return null
         val sandbox = ProjectSandbox.get(project)
         if (!sandbox.isReadAllowed(file)) return null
-        val caret = editor.caretModel.logicalPosition.line + 1
-        val sel = editor.selectionModel
-        return if (sel.hasSelection()) {
-            EditorContext(sandbox.relativePath(file), caret,
-                editor.document.getLineNumber(sel.selectionStart) + 1, editor.document.getLineNumber(sel.selectionEnd) + 1)
-        } else EditorContext(sandbox.relativePath(file), caret)
+        // Die Markierung geht als eigener (wegklickbarer) Anhang mit, siehe ComposerPanel.selectionAttachments
+        return EditorContext(sandbox.relativePath(file), editor.caretModel.logicalPosition.line + 1)
+    }
+
+    // ------------------------------------------------------------------ Markierung im Chat
+
+    /** Liest nach Maus- bzw. Tastatureingabe im Verlauf die Markierung aus und meldet sie an die Eingabe. */
+    private fun updateChatSelection(source: java.awt.Component) {
+        val editor = (com.intellij.util.ui.UIUtil.getParentOfType(com.intellij.openapi.editor.impl.EditorComponentImpl::class.java, source))?.editor
+        val owner: java.awt.Component
+        val selected: String?
+        when {
+            editor != null -> { owner = editor.contentComponent; selected = editor.selectionModel.selectedText }
+            source is javax.swing.text.JTextComponent -> { owner = source; selected = source.selectedText }
+            else -> { clearChatSelection(); return }
+        }
+        if (selected.isNullOrBlank()) {
+            // Klick ohne Markierung hebt die Chat-Markierung auf
+            clearChatSelection()
+            return
+        }
+        if (owner !== chatSelectionOwner) clearSelectionIn(chatSelectionOwner)
+        chatSelectionOwner = owner
+        chatSelectionConversation = service.current.id
+        val message = com.intellij.util.ui.UIUtil.getParentOfType(MessageSource::class.java, owner)?.sourceText
+        val hint = editor?.let { message?.let { m -> oo.assistant.chat.SelectionLines.lineOf(m, it.document.text) } } ?: 1
+        val lines = message?.let { oo.assistant.chat.SelectionLines.locate(it, selected, hint) }
+        composer.setChatSelection(oo.assistant.chat.AttachmentRef(
+            path = "", startLine = lines?.first, endLine = lines?.last,
+            chat = oo.assistant.chat.ChatSnippet(service.current.title, selected),
+        ))
+    }
+
+    private fun clearChatSelection() {
+        clearSelectionIn(chatSelectionOwner)
+        chatSelectionOwner = null
+        chatSelectionConversation = null
+        composer.setChatSelection(null)
+    }
+
+    private fun clearSelectionIn(owner: java.awt.Component?) {
+        when (owner) {
+            is javax.swing.text.JTextComponent -> owner.caret?.let { it.dot = it.dot }
+            is com.intellij.openapi.editor.impl.EditorComponentImpl -> owner.editor.selectionModel.removeSelection()
+        }
     }
 
     // ------------------------------------------------------------------ Darstellung
@@ -413,6 +488,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         questionLogs.clear()
         userViews.clear()
         streamingView = null
+        welcome = null
         val conv = service.current
         titleLabel.text = conv.title
         composer.mode = conv.mode
@@ -428,22 +504,30 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         scrollToBottom(force = true)
     }
 
-    private fun welcomeView(): JPanel = JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER))).apply {
-        isOpaque = false
-        border = JBUI.Borders.empty(ChatTheme.OUTER, 0)
-        add(JBLabel("OO-Assistant").apply { font = ChatTheme.boldFont().deriveFont(ChatTheme.fontSize() * 1.3f) })
-        val connection = CredentialsStore.cachedOrNull()
-        val hint = if (connection == null || !connection.isComplete)
-            "Bitte zuerst LiteLLM-URL und API-Key unter Einstellungen › Tools › OO-Assistant eintragen."
-        else "Ask: Fragen zum Code · Plan: Umsetzungsplan erstellen · Code: Änderungen umsetzen (mit Review)."
-        add(WrappingHtmlPane().apply { setHtml(MarkdownHtml.plain(hint)) })
-    }
+    private fun welcomeView(): WelcomeView = WelcomeView(
+        projectName = project.name,
+        mode = composer.mode,
+        // Ungeladene Zugangsdaten zählen nicht als fehlend: loadModels() lädt sie und aktualisiert die Ansicht
+        configured = CredentialsStore.cachedOrNull()?.isComplete,
+        onOpenSettings = { ShowSettingsUtil.getInstance().showSettingsDialog(project, "OO-Assistant") },
+        onModeSelected = { mode ->
+            composer.mode = mode
+            service.setMode(mode)
+            welcome?.setMode(mode)
+        },
+        onPrompt = { prompt ->
+            composer.input.text = prompt
+            composer.input.requestFocusInWindow()
+            composer.input.caretPosition = composer.input.document.length
+        },
+    ).also { welcome = it }
 
     private fun render(msg: ChatMessage, live: Boolean, index: Int) {
         when (msg.role) {
             Role.USER -> {
                 if (messages.componentCount == 1 && messages.getComponent(0) !is UserMessageView && service.current.messages.size <= 2) {
                     messages.removeAll()
+                    welcome = null
                 }
                 val view = UserMessageView(
                     project, msg.display ?: msg.content.orEmpty(), msg.attachments.filter { !it.hidden }, msg.mode,
@@ -541,6 +625,8 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private fun onEvent(event: AgentEvent) {
         when (event) {
             is AgentEvent.ConversationChanged -> {
+                // Markierung aus einem anderen Chat nicht mitsenden (gleicher Chat: Titel o. Ä. geändert – bleibt)
+                if (chatSelectionConversation != null && chatSelectionConversation != event.conversationId) clearChatSelection()
                 renderConversation()
                 syncEdit()
             }
@@ -598,7 +684,10 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             is AgentEvent.Status -> composer.statusLabel.text = event.text ?: ""
             AgentEvent.AttachmentsChanged -> composer.refreshChips()
             // Modus von außen geändert (z. B. „Auswahl erklären“): nur die Anzeige nachziehen, kein Rückruf an den Service
-            is AgentEvent.ModeChanged -> if (composer.mode != event.mode) composer.mode = event.mode
+            is AgentEvent.ModeChanged -> {
+                if (composer.mode != event.mode) composer.mode = event.mode
+                welcome?.setMode(event.mode)
+            }
         }
     }
 
@@ -669,8 +758,10 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         uiScope.launch {
             try {
                 val connection = withContext(Dispatchers.IO) { CredentialsStore.load() }
+                welcome?.setConfigured(connection.isComplete)
                 if (!connection.isComplete) return@launch
                 val models = withContext(Dispatchers.IO) { ModelCatalog.get().refresh() }
+                modelsLoadedFor = connection
                 composer.setModels(models)
                 val target = composer.model ?: AssistantSettings.get().chatModel?.takeIf { it.isNotBlank() } ?: models.firstOrNull()
                 if (target != null) {
@@ -686,6 +777,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     }
 
     override fun dispose() {
+        java.awt.Toolkit.getDefaultToolkit().removeAWTEventListener(chatInputListener)
         streamTimer.stop()
         uiScope.cancel()
     }

@@ -26,6 +26,11 @@ import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 
+/** Nachricht mit Quelltext (Markdown bzw. Nutzertext) – Bezug für Zeilenangaben von Markierungen im Chat. */
+interface MessageSource {
+    val sourceText: String
+}
+
 /**
  * Eigene Nachricht: abgerundete, leicht abgesetzte Fläche. Beim Überfahren erscheinen rechts oben
  * „Bearbeiten“ und „Fork“ (sofern [canAct] gerade erlaubt, z. B. nicht während eines Laufs).
@@ -38,7 +43,9 @@ class UserMessageView(
     onEdit: (() -> Unit)? = null,
     onFork: (() -> Unit)? = null,
     private val canAct: () -> Boolean = { true },
-) : RoundedPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER)), ChatTheme.BUBBLE_RADIUS, ChatTheme.bubbleBackground) {
+) : RoundedPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER)), ChatTheme.BUBBLE_RADIUS, ChatTheme.bubbleBackground), MessageSource {
+
+    override val sourceText: String = text
 
     /** Platz bleibt reserviert, damit das Ein-/Ausblenden der Buttons die Höhe nicht verändert. */
     private val actions = object : JPanel(HorizontalLayout(JBUI.scale(2))) {
@@ -84,8 +91,8 @@ class UserMessageView(
             add(JPanel(WrapLayout(JBUI.scale(4), JBUI.scale(4))).apply {
                 isOpaque = false
                 for (ref in attachments) {
-                    add(FileChip(project, ref.path, ref.label, ref.isDirectory, surfaceLevel = 2,
-                        onClick = { FileLinks.open(project, ref.path + (ref.startLine?.let { ":$it" } ?: "")) }))
+                    add(attachmentChip(project, ref, surfaceLevel = 2,
+                        onClick = if (ref.isChatSnippet) null else ({ FileLinks.open(project, ref.path + (ref.startLine?.let { ":$it" } ?: "")) })))
                 }
             })
         }
@@ -367,12 +374,14 @@ class ToolCallView(
 class AssistantMessageView(
     private val project: Project,
     private val onImplementPlan: (() -> Unit)? = null,
-) : JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))) {
+) : JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))), MessageSource {
 
     private val segmentPanel = JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))).apply { isOpaque = false }
     private val footer = JPanel(HorizontalLayout(JBUI.scale(6))).apply { isOpaque = false; isVisible = false }
     private val segmentViews = mutableListOf<Pair<MarkdownSegments.Segment, JComponent>>()
     private var markdown: String = ""
+
+    override val sourceText: String get() = markdown
 
     init {
         isOpaque = false

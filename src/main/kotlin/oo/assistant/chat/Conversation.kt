@@ -29,13 +29,32 @@ data class AttachmentRef(
     val contentHash: Int? = null,
     /** Nur Basis für Änderungserkennung, nicht in der UI anzeigen. */
     val hidden: Boolean = false,
+    /** Vom Nutzer im Editor markierter Zeilenbereich (statt z. B. eines Symbols). */
+    val selection: Boolean = false,
+    /** Im Chat markierter Text; [path] ist dann leer, [startLine]/[endLine] beziehen sich auf die Nachricht. */
+    val chat: ChatSnippet? = null,
 ) {
+    val isChatSnippet: Boolean get() = chat != null
+
+    /** Zeilenbereich als Text („16-20“ bzw. „16“), sonst `null`. */
+    val lineRange: String?
+        get() = startLine?.let { from -> if (endLine != null && endLine != from) "$from-$endLine" else "$from" }
+
     val label: String
-        get() = if (isDirectory && (path == "." || path.isEmpty())) "Projektstruktur" else buildString {
-            append(path.substringAfterLast('/'))
-            if (startLine != null) append(":").append(startLine).append(if (endLine != null && endLine != startLine) "-$endLine" else "")
+        get() = when {
+            chat != null -> "Chat: " + chat.title + (lineRange?.let { " $it" } ?: "")
+            isDirectory && (path == "." || path.isEmpty()) -> "Projektstruktur"
+            else -> path.substringAfterLast('/') + (lineRange?.let { ":$it" } ?: "")
         }
+
+    /** Gleiche Quelle und gleicher Bereich (unabhängig von Hash und Sichtbarkeit). */
+    fun sameTarget(other: AttachmentRef): Boolean =
+        path == other.path && startLine == other.startLine && endLine == other.endLine && chat == other.chat
 }
+
+/** Im Chat markierter Text (Titel des Chats zum Zeitpunkt der Auswahl). */
+@Serializable
+data class ChatSnippet(val title: String, val text: String)
 
 @Serializable
 data class ChatMessage(

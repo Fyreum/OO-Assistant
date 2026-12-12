@@ -172,7 +172,7 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
     val pendingAttachments: List<AttachmentRef> get() = pending.toList()
 
     fun addAttachment(ref: AttachmentRef) {
-        pending.removeIf { it.path == ref.path && it.startLine == ref.startLine && it.endLine == ref.endLine }
+        pending.removeIf { it.sameTarget(ref) }
         pending += ref
         emit(AgentEvent.AttachmentsChanged)
     }

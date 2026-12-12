@@ -73,6 +73,12 @@ object ContextComposer {
         if (attachments.isNotEmpty()) {
             sb.append("attachments:\n")
             for (ref in attachments) {
+                val snippet = ref.chat
+                if (snippet != null) {
+                    sb.append(renderChatSnippet(ref, snippet))
+                    frozen += ref.copy(contentHash = null)
+                    continue
+                }
                 try {
                     val file = sandbox.findForRead(ref.path)
                     val rel = sandbox.relativePath(file)
@@ -103,7 +109,8 @@ object ContextComposer {
                             ref.startLine != null -> {
                                 val from = ref.startLine.coerceIn(1, total.coerceAtLeast(1))
                                 val to = min((ref.endLine ?: from).coerceAtLeast(from), from + settings.maxReadWindowLines * 2 - 1).coerceAtMost(total)
-                                "--- $rel lines $from-$to (of $total) ---\n" + ToolSupport.numbered(doc, from, to)
+                                val kind = if (ref.selection) ", selected by the user" else ""
+                                "--- $rel lines $from-$to (of $total$kind) ---\n" + ToolSupport.numbered(doc, from, to)
                             }
                             total <= settings.largeFileLineThreshold ->
                                 "--- $rel ($total lines) ---\n" + ToolSupport.numbered(doc, 1, total)
@@ -150,4 +157,21 @@ object ContextComposer {
         sb.append("</context>\n\n").append(userText.trim())
         return Composed(sb.toString(), frozen, warnings)
     }
+
+    /** Im Chat markierter Text: wörtlich (gekürzt), mit Herkunft – keine Datei, daher ohne Hash. */
+    internal fun renderChatSnippet(ref: AttachmentRef, snippet: ChatSnippet): String {
+        val text = snippet.text.trimEnd()
+        val cut = text.length > MAX_CHAT_SNIPPET_CHARS
+        val body = if (cut) text.take(MAX_CHAT_SNIPPET_CHARS) else text
+        val lines = ref.lineRange?.let { " lines $it" } ?: ""
+        val title = snippet.title.replace(Regex("[\\r\\n]+"), " ").take(120)
+        return buildString {
+            append("--- selected by the user in this chat (\"").append(title).append("\"").append(lines)
+            if (cut) append(", truncated")
+            append(") ---\n").append(body).append('\n')
+            append("--- end of chat selection ---\n")
+        }
+    }
+
+    private const val MAX_CHAT_SNIPPET_CHARS = 20_000
 }

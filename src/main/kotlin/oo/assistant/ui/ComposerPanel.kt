@@ -9,6 +9,13 @@ import com.intellij.ide.util.gotoByName.GotoSymbolModel2
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.EditorKind
+import com.intellij.openapi.editor.event.EditorFactoryEvent
+import com.intellij.openapi.editor.event.EditorFactoryListener
+import com.intellij.openapi.editor.event.SelectionEvent
+import com.intellij.openapi.editor.event.SelectionListener
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorManagerEvent
@@ -44,6 +51,8 @@ import javax.swing.TransferHandler
 /**
  * Eingabebereich: Karte mit Anhängen, Text, Plus-Menü und Senden; darunter Modus, Modell, Reasoning und Status.
  * Die aktive Editor-Datei wird automatisch als Kontext mitgesendet (als Chip sichtbar, wegklickbar).
+ * Ebenso Markierungen: je Datei die aktuelle Auswahl im Editor sowie eine Markierung im Chat – jeweils als
+ * eigener Chip, bis sie aufgehoben, weggeklickt oder mit einer Nachricht gesendet wurde.
  */
 class ComposerPanel(
     private val project: Project,
@@ -125,6 +134,15 @@ class ComposerPanel(
 
     val includeActiveFile: Boolean
         get() = activeFile != null && dismissedActiveFile != activeFile
+
+    /** Aktuelle Markierung je Datei (relativer Pfad), zuletzt geänderte zuletzt. */
+    private val editorSelections = LinkedHashMap<String, AttachmentRef>()
+    /** Markierung im Chat (höchstens eine; gesetzt von [ChatPanel]). */
+    private var chatSelection: AttachmentRef? = null
+    /** Weggeklickte bzw. bereits gesendete Markierungen – erscheinen erst nach einer neuen Auswahl wieder. */
+    private val dismissedSelections = HashSet<AttachmentRef>()
+    /** Markierungen ändern sich beim Ziehen laufend – Chips gesammelt neu aufbauen. */
+    private val selectionRefresh = javax.swing.Timer(SELECTION_DELAY_MS) { refreshChips() }.apply { isRepeats = false }
 
     var mode: ChatMode
         get() = modeSelector.selected ?: ChatMode.ASK
@@ -249,12 +267,74 @@ class ComposerPanel(
         refreshChips()
     }
 
-    /** Verfolgt die aktive Editor-Datei, solange [parent] lebt. */
+    /** Verfolgt die aktive Editor-Datei und die Markierungen in Editoren, solange [parent] lebt. */
     fun trackActiveFile(parent: Disposable) {
         project.messageBus.connect(parent).subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
             override fun selectionChanged(event: FileEditorManagerEvent) = updateActiveFile()
         })
+        val factory = EditorFactory.getInstance()
+        factory.eventMulticaster.addSelectionListener(object : SelectionListener {
+            override fun selectionChanged(e: SelectionEvent) = updateEditorSelection(e.editor)
+        }, parent)
+        factory.addEditorFactoryListener(object : EditorFactoryListener {
+            override fun editorReleased(event: EditorFactoryEvent) {
+                val rel = fileOf(event.editor)?.let { sandbox.relativePath(it) } ?: return
+                // Andere Editoren derselben Datei (geteilte Ansicht) behalten ihre Markierung
+                val other = factory.getEditors(event.editor.document, project).firstOrNull { it !== event.editor && it.selectionModel.hasSelection() }
+                if (other != null) updateEditorSelection(other) else if (editorSelections.remove(rel) != null) scheduleSelectionRefresh()
+            }
+        }, parent)
+        Disposer.register(parent) { selectionRefresh.stop() }
+        factory.allEditors.filter { it.selectionModel.hasSelection() }.forEach { updateEditorSelection(it) }
         updateActiveFile()
+    }
+
+    /** Datei eines Haupteditors dieses Projekts, sofern lesbar – sonst `null` (Konsolen, Diffs, Code-Blöcke im Chat …). */
+    private fun fileOf(editor: Editor): VirtualFile? {
+        if (editor.project != project || editor.editorKind != EditorKind.MAIN_EDITOR) return null
+        val file = FileDocumentManager.getInstance().getFile(editor.document) ?: return null
+        return file.takeIf { it.isValid && it.isInLocalFileSystem && !it.isDirectory && sandbox.isReadAllowed(it) }
+    }
+
+    private fun updateEditorSelection(editor: Editor) {
+        val file = fileOf(editor) ?: return
+        val rel = sandbox.relativePath(file)
+        val ref = selectionRef(editor, rel)
+        val previous = editorSelections[rel]
+        if (ref == previous) return
+        editorSelections.remove(rel)
+        if (ref != null) editorSelections[rel] = ref
+        // Neue Auswahl in der Datei: frühere „weggeklickt“-Markierungen dieser Datei vergessen
+        dismissedSelections.removeIf { it.chat == null && it.path == rel && it != ref }
+        scheduleSelectionRefresh()
+    }
+
+    private fun scheduleSelectionRefresh() {
+        selectionRefresh.restart()
+    }
+
+    /**
+     * Setzt die Markierung im Chat (`null` = aufgehoben). Eine neue Markierung ersetzt die vorige;
+     * „weggeklickt“ gilt nur für genau diese Markierung.
+     */
+    fun setChatSelection(ref: AttachmentRef?) {
+        if (ref == chatSelection) return
+        chatSelection = ref
+        dismissedSelections.removeIf { it.chat != null && it != ref }
+        scheduleSelectionRefresh()
+    }
+
+    /** Markierungen, die mit der nächsten Nachricht gesendet werden (ohne bereits angehängte Bereiche). */
+    fun selectionAttachments(): List<AttachmentRef> {
+        val pending = service.pendingAttachments
+        return (editorSelections.values.toList() + listOfNotNull(chatSelection))
+            .filter { it !in dismissedSelections && pending.none { p -> p.sameTarget(it) } }
+    }
+
+    /** Nach dem Senden: die gesendeten Markierungen nicht erneut anbieten, bis sich die Auswahl ändert. */
+    fun consumeSelections(sent: List<AttachmentRef>) {
+        dismissedSelections += sent
+        refreshChips()
     }
 
     private fun updateActiveFile() {
@@ -381,6 +461,7 @@ class ComposerPanel(
     }
 
     fun refreshChips() {
+        selectionRefresh.stop()
         chips.removeAll()
         val pending = service.pendingAttachments
         val active = activeFile
@@ -388,13 +469,17 @@ class ComposerPanel(
             val rel = sandbox.relativePath(active)
             if (pending.none { it.path == rel && it.startLine == null }) {
                 chips.add(FileChip(project, rel, active.name, false, surfaceLevel = 1, suffix = "aktiv",
-                    tooltip = "Aktive Datei – wird automatisch mitgesendet (Pfad, Cursor, Auswahl)",
+                    tooltip = "Aktive Datei – wird automatisch mitgesendet (Pfad und Cursor)",
                     onRemove = { dismissedActiveFile = active; refreshChips() }))
             }
         }
+        for (ref in selectionAttachments()) {
+            chips.add(attachmentChip(project, ref, surfaceLevel = 1,
+                onClick = if (ref.chat == null) ({ FileLinks.open(project, "${ref.path}:${ref.startLine}") }) else null,
+                onRemove = { dismissedSelections += ref; refreshChips() }))
+        }
         for (ref in pending) {
-            chips.add(FileChip(project, ref.path, ref.label, ref.isDirectory, surfaceLevel = 1, onRemove = { service.removeAttachment(ref) },
-                icon = if (ref.path == "." || ref.path.isEmpty()) AllIcons.Actions.ProjectDirectory else null))
+            chips.add(attachmentChip(project, ref, surfaceLevel = 1, onRemove = { service.removeAttachment(ref) }))
         }
         chips.isVisible = chips.componentCount > 0 && question == null
         chips.revalidate()
@@ -475,9 +560,24 @@ class ComposerPanel(
         private const val MIN_LINES = 2
         private const val MAX_LINES = 10
         private const val BAR_INSET = 8
+        private const val SELECTION_DELAY_MS = 120
         private const val PLACEHOLDER = "Nachricht an OO-Assistant…  (@ fügt Kontext hinzu)"
         private const val QUESTION_PLACEHOLDER = "Eigene Antwort eingeben – oder leer lassen für die gewählte Option"
     }
+}
+
+/** Markierung des Editors als Zeilenbereich; endet sie am Zeilenanfang, zählt diese Zeile nicht mit. */
+internal fun selectionRef(editor: Editor, rel: String): AttachmentRef? {
+    val sel = editor.selectionModel
+    if (!sel.hasSelection()) return null
+    val doc = editor.document
+    val start = sel.selectionStart
+    val end = sel.selectionEnd
+    if (end <= start) return null
+    val from = doc.getLineNumber(start)
+    var to = doc.getLineNumber(end)
+    if (to > from && doc.getLineStartOffset(to) == end) to--
+    return AttachmentRef(rel, from + 1, to + 1, selection = true)
 }
 
 /** Textfeld behält Copy/Paste, Dateien werden an den Drop-Handler weitergereicht. */

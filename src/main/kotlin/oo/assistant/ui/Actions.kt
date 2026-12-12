@@ -28,14 +28,7 @@ class AddToChatAction : DumbAwareAction() {
         val editor = e.getData(CommonDataKeys.EDITOR)
         val editorFile = e.getData(CommonDataKeys.VIRTUAL_FILE)
         if (editor != null && editorFile != null && editor.selectionModel.hasSelection()) {
-            if (sandbox.isReadAllowed(editorFile)) {
-                val doc = editor.document
-                service.addAttachment(AttachmentRef(
-                    sandbox.relativePath(editorFile),
-                    startLine = doc.getLineNumber(editor.selectionModel.selectionStart) + 1,
-                    endLine = doc.getLineNumber(editor.selectionModel.selectionEnd) + 1,
-                ))
-            }
+            if (sandbox.isReadAllowed(editorFile)) selectionRef(editor, sandbox.relativePath(editorFile))?.let { service.addAttachment(it) }
         } else {
             val files = e.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY) ?: editorFile?.let { arrayOf(it) } ?: return
             files.filter { sandbox.isReadAllowed(it) }.forEach {

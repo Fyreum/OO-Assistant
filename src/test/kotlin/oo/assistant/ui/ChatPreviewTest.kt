@@ -51,7 +51,9 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
         val conv = ChatService.get(project).current
         conv.title = "OO-Assistant: Projektzusammenfassung"
         conv.messages += ChatMessage(role = Role.USER, content = "fasse die wichtigsten punkte des projekts zusammen", mode = ChatMode.PLAN,
-            attachments = listOf(AttachmentRef("src/InvoiceService.php"), AttachmentRef("PLAN.md", 10, 40), AttachmentRef("src", isDirectory = true)))
+            attachments = listOf(AttachmentRef("src/InvoiceService.php"), AttachmentRef("PLAN.md", 10, 40), AttachmentRef("src", isDirectory = true),
+                AttachmentRef("src/InvoiceService.php", 2, 3, selection = true),
+                AttachmentRef("", 16, 20, chat = oo.assistant.chat.ChatSnippet("Pixelwerte in CSS umrechnen", "val width = 120"))))
         conv.messages += ChatMessage(role = Role.ASSISTANT, content = "", mode = ChatMode.PLAN, toolCalls = listOf(
             ToolCall("c1", "read_file", """{"path":"PLAN.md"}"""), ToolCall("c2", "list_directory", """{"path":"src"}""")))
         conv.messages += ChatMessage(role = Role.TOOL, content = "# Plan …", toolCallId = "c1", toolName = "read_file")
@@ -100,6 +102,11 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
                 com.intellij.openapi.fileEditor.OpenFileDescriptor(project, root.findFileByRelativePath(name)!!).navigate(true)
             }
         }.onFailure { println("open editor failed: $it") }
+        // Markierung in einem Editor: erscheint als „Auswahl“-Chip in der Eingabe
+        val selectionDoc = com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(root.findFileByRelativePath("src/InvoiceService.php")!!)!!
+        val selectionEditor = com.intellij.openapi.editor.EditorFactory.getInstance().createEditor(selectionDoc, project, com.intellij.openapi.editor.EditorKind.MAIN_EDITOR)
+        Disposer.register(testRootDisposable) { com.intellij.openapi.editor.EditorFactory.getInstance().releaseEditor(selectionEditor) }
+        selectionEditor.selectionModel.setSelection(selectionDoc.getLineStartOffset(1), selectionDoc.getLineStartOffset(2))
         val out = Path.of(System.getProperty("user.dir"), "build", "ui-preview")
         Files.createDirectories(out)
         println("headless=" + GraphicsEnvironment.isHeadless())
@@ -118,9 +125,15 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
             }
             render(out.resolve("chat-dark-narrow.png"), expand = false, width = 300)
         }
-        if (switchTheme(dark = true)) renderMarkdown(out.resolve("markdown-dark.png"))
+        if (switchTheme(dark = true)) {
+            renderMarkdown(out.resolve("markdown-dark.png"))
+            renderWelcome(out.resolve("welcome-dark.png"), configured = true)
+            renderWelcome(out.resolve("welcome-setup-dark.png"), configured = false)
+            renderWelcome(out.resolve("welcome-narrow-dark.png"), configured = true, width = 300)
+        }
         if (switchTheme(dark = false)) {
             renderMarkdown(out.resolve("markdown-light.png"))
+            renderWelcome(out.resolve("welcome-light.png"), configured = true)
             renderComponent(out.resolve("quota-normal-light.png")) { QuotaButton().apply { showForPreview(PREVIEW_QUOTAS.first().second) }.createPopupContent() }
         }
     }
@@ -159,6 +172,27 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
         g.dispose()
         ImageIO.write(image, "png", file.toFile())
         frame.dispose()
+        println("wrote $file")
+    }
+
+    /** Startansicht eines leeren Chats. */
+    private fun renderWelcome(file: Path, configured: Boolean, width: Int = 480) {
+        val view = WelcomeView(project.name, ChatMode.PLAN, configured, {}, {}, {})
+        val panel = javax.swing.JPanel(StackLayout()).apply {
+            background = ChatTheme.background
+            border = com.intellij.util.ui.JBUI.Borders.empty(ChatTheme.OUTER)
+            add(view)
+            setSize(width, 2000)
+        }
+        repeat(3) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
+        val height = panel.preferredSize.height
+        panel.setSize(width, height)
+        repeat(2) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
+        val image = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
+        val g = image.createGraphics()
+        panel.paint(g)
+        g.dispose()
+        ImageIO.write(image, "png", file.toFile())
         println("wrote $file")
     }
 
@@ -201,6 +235,10 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
                 UIUtil.dispatchAllInvocationEvents()
             }
             findAll(panel, QuotaButton::class.java).forEach { it.showForPreview(PREVIEW_QUOTAS.first().second); it.repaint() }
+            findAll(panel, ComposerPanel::class.java).single().setChatSelection(
+                AttachmentRef("", 16, 20, chat = oo.assistant.chat.ChatSnippet("OO-Assistant: Projektzusammenfassung", "Pakete unter src/main")))
+            findAll(panel, ComposerPanel::class.java).single().refreshChips()
+            repeat(2) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
             if (question) {
                 val pending = oo.assistant.chat.PendingQuestion("q", listOf(
                     oo.assistant.chat.UserQuestion("Wie soll es weitergehen?", "Weiter", listOf(
