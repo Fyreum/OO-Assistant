@@ -16,6 +16,8 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.project.DumbAwareAction
@@ -51,8 +53,17 @@ import javax.swing.SwingUtilities
  * Review aller Agent-Änderungen: Dateiliste + Diff (Original ↔ aktueller Stand).
  * Annehmen/Verwerfen pro Datei, pro Abschnitt (Cursor im Diff) oder alles.
  * Die rechte Seite ist das echte Dokument – die Revert-Pfeile des Diff-Viewers funktionieren ebenfalls.
+ *
+ * Wird sowohl im Tool-Window-Tab als auch im großen [ReviewDialog] verwendet ([inDialog]).
  */
-class ReviewPanel(private val project: Project, parent: Disposable) : JPanel(BorderLayout()), Disposable {
+class ReviewPanel(
+    private val project: Project,
+    parent: Disposable,
+    private val inDialog: Boolean = false,
+    initialPath: String? = null,
+    /** Im Dialog: vor „Datei öffnen“ den Dialog schließen, sonst bliebe der Editor dahinter blockiert. */
+    private val beforeOpenFile: () -> Unit = {},
+) : JPanel(BorderLayout()), Disposable {
 
     private val tracker = ChangeTracker.get(project)
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
@@ -75,28 +86,35 @@ class ReviewPanel(private val project: Project, parent: Disposable) : JPanel(Bor
     }
     private val diffPanel: DiffRequestPanel = DiffManager.getInstance().createRequestPanel(project, this, null)
     private val summary = JBLabel().apply { border = JBUI.Borders.empty(0, 8) }
+    private var preferredPath: String? = initialPath
 
     init {
         Disposer.register(parent, this)
         val group = DefaultActionGroup().apply {
-            add(simple("Datei übernehmen", AllIcons.Actions.Checked) { selected()?.let { c -> uiScope.launch { tracker.acceptFile(c.path) } } })
+            add(simple("Datei übernehmen", AllIcons.Actions.Checked) { selected()?.let { c -> launchAction { tracker.acceptFile(c.path) } } })
             add(simple("Datei verwerfen", AllIcons.Actions.Rollback) {
                 selected()?.let { c ->
-                    if (Messages.showYesNoDialog(project, "Änderungen an ${c.path} verwerfen?", "OO-Assistant", null) == Messages.YES) {
-                        uiScope.launch { tracker.rejectFile(c.path) }
+                    if (Messages.showYesNoDialog(this@ReviewPanel, "Änderungen an ${c.path} verwerfen?", "OO-Assistant", null) == Messages.YES) {
+                        launchAction { tracker.rejectFile(c.path) }
                     }
                 }
             })
             addSeparator()
-            add(simple("Alle übernehmen", AllIcons.Actions.CheckMulticaret) { uiScope.launch { tracker.acceptAll() } })
+            add(simple("Alle übernehmen", AllIcons.Actions.CheckMulticaret) { launchAction { tracker.acceptAll() } })
             add(simple("Alle verwerfen", AllIcons.Actions.Cancel) {
-                if (Messages.showYesNoDialog(project, "Alle Agent-Änderungen verwerfen?", "OO-Assistant", null) == Messages.YES) {
-                    uiScope.launch { tracker.rejectAll() }
+                if (Messages.showYesNoDialog(this@ReviewPanel, "Alle Agent-Änderungen verwerfen?", "OO-Assistant", null) == Messages.YES) {
+                    launchAction { tracker.rejectAll() }
                 }
             })
             addSeparator()
-            add(simple("Datei öffnen", AllIcons.Actions.EditSource) { selected()?.let { FileLinks.open(project, it.path) } })
+            add(simple("Datei öffnen", AllIcons.Actions.EditSource) {
+                selected()?.let { c ->
+                    beforeOpenFile()
+                    FileLinks.open(project, c.path)
+                }
+            })
             add(simple("Aktualisieren", AllIcons.Actions.Refresh) { refresh() })
+            if (!inDialog) add(simple("In großem Fenster öffnen", AllIcons.Actions.MoveToWindow) { openInDialog() })
         }
         val toolbar = ActionManager.getInstance().createActionToolbar("OOAssistantReview", group, true)
         toolbar.targetComponent = this
@@ -105,7 +123,7 @@ class ReviewPanel(private val project: Project, parent: Disposable) : JPanel(Bor
             add(summary, BorderLayout.CENTER)
             add(toolbar.component, BorderLayout.EAST)
         }
-        val splitter = JBSplitter(true, 0.25f).apply {
+        val splitter = JBSplitter(true, if (inDialog) 0.2f else 0.25f).apply {
             firstComponent = JBScrollPane(list)
             secondComponent = diffPanel.component
         }
@@ -118,8 +136,9 @@ class ReviewPanel(private val project: Project, parent: Disposable) : JPanel(Bor
     }
 
     fun refresh() {
-        uiScope.launch {
-            val previous = selected()?.path
+        // Nur lesend – darf daher in jeder Modalität laufen (auch während der modale Dialog offen ist).
+        uiScope.launch(ModalityState.any().asContextElement()) {
+            val previous = preferredPath?.also { preferredPath = null } ?: selected()?.path
             val changes = tracker.pendingChanges()
             model.clear()
             changes.forEach { model.addElement(it) }
@@ -131,6 +150,22 @@ class ReviewPanel(private val project: Project, parent: Disposable) : JPanel(Bor
     }
 
     private fun selected(): PendingChange? = list.selectedValue
+
+    fun selectedPath(): String? = selected()?.path
+
+    /** Schreibende Aktionen laufen in der Modalität, in der sie ausgelöst wurden (Tool-Window bzw. Dialog). */
+    private fun launchAction(block: suspend () -> Unit) {
+        uiScope.launch(ModalityState.current().asContextElement()) { block() }
+    }
+
+    private fun openInDialog() {
+        val dialog = ReviewDialog(project, selected()?.path)
+        dialog.show()
+        dialog.selectedPath?.let { path ->
+            preferredPath = path
+            refresh()
+        }
+    }
 
     private fun showDiff(change: PendingChange?) {
         if (change == null) {
@@ -168,7 +203,7 @@ class ReviewPanel(private val project: Project, parent: Disposable) : JPanel(Bor
             val hunk = tracker.hunks(original, current).firstOrNull { h ->
                 if (onRight) line in h.start2 until maxOf(h.end2, h.start2 + 1) else line in h.start1 until maxOf(h.end1, h.start1 + 1)
             } ?: return
-            uiScope.launch {
+            launchAction {
                 if (accept) tracker.acceptHunk(change.path, hunk) else tracker.rejectHunk(change.path, hunk)
             }
         }
