@@ -15,6 +15,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.vcs.VcsDataKeys
 import com.intellij.openapi.vcs.changes.Change
 import com.intellij.openapi.vcs.changes.ContentRevision
+import com.intellij.vcs.branch.BranchStateProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -66,6 +67,7 @@ class GenerateCommitMessageAction : DumbAwareAction("Commit-Message erzeugen (OO
         val settings = AssistantSettings.get()
         val diff = DiffCollector.collect(project, changes, listOutsideFiles = true)
         val rules = RulesLoader.load(project).text
+        val branch = currentBranch(project, changes)
         val model = settings.smallModel?.takeIf { it.isNotBlank() } ?: settings.chatModel.orEmpty()
         if (model.isBlank()) throw IllegalStateException("Kein Modell konfiguriert.")
         val body = buildJsonObject {
@@ -73,7 +75,7 @@ class GenerateCommitMessageAction : DumbAwareAction("Commit-Message erzeugen (OO
             put("messages", JsonArray(listOf(
                 buildJsonObject {
                     put("role", "system")
-                    put("content", Prompts.commitMessage(settings.commitLanguage.orEmpty(), settings.commitConvention.orEmpty(), rules))
+                    put("content", Prompts.commitMessage(settings.commitLanguage.orEmpty(), settings.commitConvention.orEmpty(), rules, branch))
                 },
                 buildJsonObject { put("role", "user"); put("content", diff) },
             )))
@@ -97,6 +99,18 @@ class GenerateCommitMessageAction : DumbAwareAction("Commit-Message erzeugen (OO
             }
         }
         setText(project, document, clean(result.content))
+    }
+
+    /** Aktueller Branch des Repositorys der ersten Änderung (VCS-unabhängig, z. B. für Ticketnummern); null, wenn unbekannt. */
+    private fun currentBranch(project: Project, changes: List<Change>): String? {
+        val path = changes.firstNotNullOfOrNull { (it.afterRevision ?: it.beforeRevision)?.file } ?: return null
+        return try {
+            BranchStateProvider.EP_NAME.getExtensionList(project).firstNotNullOfOrNull { it.getCurrentBranch(path)?.branchName }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun clean(text: String) = text.trim().removePrefix("```").removeSuffix("```").trim()

@@ -10,8 +10,10 @@ object UnifiedDiff {
         val sb = StringBuilder()
         sb.append("--- ").append(if (before == null) "/dev/null" else "a/$path").append('\n')
         sb.append("+++ ").append(if (after == null) "/dev/null" else "b/$path").append('\n')
-        val a = before.orEmpty()
-        val b = after.orEmpty()
+        // Zeilenenden angleichen: Git liefert die alte Fassung bei core.autocrlf=true mit CRLF, IntelliJ die aktuelle
+        // normalisiert mit LF – sonst unterschiede sich jede Zeile um ein \r und der Diff zeigte die ganze Datei.
+        val a = normalizeLineEndings(before.orEmpty())
+        val b = normalizeLineEndings(after.orEmpty())
         val aLines = a.split('\n')
         val bLines = b.split('\n')
         val fragments = ComparisonManager.getInstance().compareLines(a, b, ComparisonPolicy.DEFAULT, DumbProgressIndicator.INSTANCE)
@@ -47,4 +49,6 @@ object UnifiedDiff {
         }
         return sb.toString()
     }
+
+    private fun normalizeLineEndings(text: String) = text.replace("\r\n", "\n").replace('\r', '\n')
 }

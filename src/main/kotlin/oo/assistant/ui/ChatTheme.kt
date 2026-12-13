@@ -122,6 +122,7 @@ object ChatTheme {
             li.task-list-item { list-style-type: none; }
             .task-done { color: ${ColorUtil.toHtmlColor(link)}; }
             .task-open { color: $mutedColor; }
+            ${severityCss()}
             code { font-family: '$mono'; font-size: ${pt(0.9)}; background-color: ${ColorUtil.toHtmlColor(inlineCodeBackground)}; }
             pre { font-family: '$mono'; font-size: ${pt(0.9)}; margin-top: 0; margin-bottom: ${px(8)}; }
             a { color: ${ColorUtil.toHtmlColor(link)}; text-decoration: none; }
@@ -134,6 +135,19 @@ object ChatTheme {
             div.hr { font-size: 1pt; margin-top: ${px(4)}; margin-bottom: ${px(6)}; border-top: 1px solid $border; }
             p.first, h1.first, h2.first, h3.first, h4.first, h5.first, h6.first, ul.first, ol.first, table.first, blockquote.first { margin-top: 0; }
         """.trimIndent()
+    }
+
+    /** Schweregrad-Labels in Review-Befunden: Text in der Signalfarbe auf einer leicht getönten Fläche. */
+    private val severities = listOf(
+        "hoch" to error,
+        "mittel" to JBColor(0xB86E00, 0xE0A04A),
+        "niedrig" to JBColor(0x2E6BD9, 0x7FA6F0),
+        "vorbestehend" to muted,
+    )
+
+    private fun severityCss(): String = severities.joinToString("\n") { (level, color) ->
+        val tint = ColorUtil.mix(UIUtil.getPanelBackground(), color, 0.18)
+        ".sev-$level { font-weight: bold; color: ${ColorUtil.toHtmlColor(color)}; background-color: ${ColorUtil.toHtmlColor(tint)}; }"
     }
 
     /** Vollständiges HTML-Dokument mit Stylesheet. Der erste Block bekommt keinen oberen Abstand. */

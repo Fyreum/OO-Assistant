@@ -123,8 +123,14 @@ class AssistantConfigurable : BoundConfigurable("OO Assistant") {
             }
             group("Commit-Messages") {
                 row("Sprache:") { textField().bindText({ s.commitLanguage.orEmpty() }, { s.commitLanguage = it }) }
-                row("Konvention:") {
-                    textField().bindText({ s.commitConvention.orEmpty() }, { s.commitConvention = it }).columns(COLUMNS_LARGE)
+                row { label("Konvention:") }
+                row {
+                    textArea().bindText({ s.commitConvention.orEmpty() }, { s.commitConvention = it })
+                        .rows(9).align(AlignX.FILL)
+                        .applyToComponent { lineWrap = true; wrapStyleWord = true }
+                }
+                row {
+                    comment("Der aktuelle Branchname wird mitgeschickt, damit das Modell z. B. die Jira-Ticketnummer übernehmen kann.")
                 }
             }
             group("MCP-Server (Streamable HTTP)") {

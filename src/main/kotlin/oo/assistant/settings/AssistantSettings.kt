@@ -39,7 +39,7 @@ class AssistantSettingsState : BaseState() {
     var writeDenyPatterns by string(DEFAULT_WRITE_DENY_PATTERNS.joinToString("\n"))
     var confirmDestructiveTools by property(true)
     var commitLanguage by string("Deutsch")
-    var commitConvention by string("Conventional Commits (type(scope): subject), Betreffzeile max. 72 Zeichen, danach optional Stichpunkte")
+    var commitConvention by string(DEFAULT_COMMIT_CONVENTION)
     /** Commit-Prüfung (Checkbox „Mit OO Assistant prüfen“ im Commit-Fenster) – kostet eine Anfrage pro Commit. */
     var reviewBeforeCommit by property(false)
     var historyRetentionDays by property(90)
@@ -58,6 +58,16 @@ class AssistantSettingsState : BaseState() {
         val DEFAULT_WRITE_DENY_PATTERNS = listOf(
             ".git/", ".idea/", "vendor/", "node_modules/",
         )
+        val DEFAULT_COMMIT_CONVENTION = """
+            Genau eine Zeile im Format: [<Kategorie/Controller/Thema>] <Beschreibung> (<Jira-Ticket>)
+            - Kategorie: betroffener Controller, Bereich oder Thema, z. B. AssortmentController, PermaWK, ADS
+            - Beschreibung im Imperativ („Zeige …“, „Blende … aus“, „Aktiviere …“), kein Punkt am Ende
+            - Jira-Ticket optional: nur angeben, wenn es aus dem Branchnamen hervorgeht (z. B. OOEC-123456), nie erfinden; sonst die Klammer weglassen
+            Beispiele:
+            [AssortmentController] Zeige Sortimentsfilter auch im mobilen an (OOEC-123456)
+            [PermaWK] Blende Seitenleiste im mobilen aus (OOEC-123456)
+            [ADS] Aktiviere Google Analytics Tracking
+        """.trimIndent()
     }
 }
 

@@ -133,10 +133,24 @@ object PromptLibrary {
         Fehler und Risiken: Logikfehler, Randfälle, fehlende Fehlerbehandlung, Sicherheit (Injection, Validierung, Rechte,
         Geheimnisse im Code), vergessene Debug-Ausgaben, auskommentierten Code und TODOs, unvollständige Umbenennungen,
         Widersprüche zwischen den Dateien, fehlende Tests oder Doku bei geänderten Schnittstellen.
-        Lies den umgebenden Code mit den Tools, wenn der Diff allein nicht reicht.
-        Gib jeden Befund als Listenpunkt aus: `pfad:zeile` (Zeile in der neuen Fassung), Schweregrad (hoch/mittel/niedrig),
-        Problem und konkreter Vorschlag – sortiert nach Schweregrad. Keine reinen Stilfragen. Ändere keine Dateien.
-        Fällt nichts Relevantes auf, sag das in einem Satz.
+        Lies den umgebenden Code mit den Tools, wenn der Diff allein nicht reicht. Wirkt der Diff unplausibel (z. B. eine
+        ganze Datei geändert bei kleiner Änderung), prüfe das selbst mit vcs_diff, statt dem Nutzer Prüfungen aufzutragen.
+
+        Melde nur, was ein sorgfältiger Reviewer vor dem Commit tatsächlich ansprechen würde:
+        - Keine hypothetischen Risiken („könnte lang werden“), keine reinen Stilfragen.
+        - Jede Ursache nur einmal, auch wenn sie mehrere Stellen betrifft.
+        - Fehlende Tests nur, wenn nicht-triviale Logik hinzukommt oder sich ändert.
+        - Probleme, die schon vor der Änderung bestanden, höchstens als [vorbestehend] und nur, wenn sie relevant sind.
+
+        Schweregrade:
+        - hoch: Fehlverhalten im normalen Gebrauch, Sicherheitsproblem oder Datenverlust
+        - mittel: echter Fehler in einem Randfall oder klarer Widerspruch zwischen den geänderten Dateien
+        - niedrig: echter, aber unkritischer Mangel (z. B. vergessene Debug-Ausgabe, irreführender Name)
+
+        Antworte nur mit einer Liste, sortiert nach Schweregrad, jeder Punkt genau in dieser Form:
+        - [hoch|mittel|niedrig|vorbestehend] `pfad:zeile` – Problem. **Vorschlag:** konkrete Änderung
+        (Zeile in der neuen Fassung.) Keine Überschriften, keine Einleitung, keine Liste geprüfter Punkte, kein Fazit.
+        Fällt nichts Relevantes auf, sag das in einem Satz. Ändere keine Dateien.
 
         ${PromptCommand.ARGUMENTS}
         """.trimIndent(),

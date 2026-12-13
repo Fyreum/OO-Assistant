@@ -100,8 +100,15 @@ object Prompts {
 
     const val TITLE = "Gib einen kurzen, prägnanten Titel (max. 6 Wörter, keine Anführungszeichen) für dieses Gespräch zurück. Nur den Titel."
 
-    fun commitMessage(language: String, convention: String, rules: String?) = buildString {
-        append("You write git commit messages from a diff. Language: $language. Convention: $convention.\n")
+    fun commitMessage(language: String, convention: String, rules: String?, branch: String? = null) = buildString {
+        append("You write git commit messages from a diff.")
+        if (language.isNotBlank()) append(" Language: ").append(language.trim()).append('.')
+        append('\n')
+        if (convention.isNotBlank()) append("Convention:\n").append(convention.trim()).append("\n\n")
+        if (!branch.isNullOrBlank()) {
+            append("Current branch: ").append(branch.trim())
+            append(" (take ticket IDs only from here if the convention asks for them; never invent one).\n")
+        }
         append("Describe WHAT changed and WHY (infer intent from the code). Be specific, no generic phrases. ")
         append("Output only the commit message, no code fences, no explanations.\n")
         if (!rules.isNullOrBlank()) append("\nProject rules (respect commit-related parts):\n").append(rules.take(4000))
@@ -127,10 +134,21 @@ object Prompts {
         append("bugs, security issues (injection, missing validation, secrets or credentials in code), leftover debug output, ")
         append("unfinished or broken code, inconsistencies between the changed files, a commit message that contradicts the changes. ")
         append("Ignore style and taste. You only see the diff - do not guess about code you cannot see.\n")
+        append("Do not report hypothetical risks (\"could become long\", \"might be misused\"), missing tests for trivial code, ")
+        append("or problems that already existed before this change. Report each root cause once.\n")
+        append(SEVERITY_LEVELS_EN)
         append("If there is nothing significant, answer with exactly: OK\n")
-        append("Otherwise answer with ISSUES on the first line, followed by a Markdown list ordered by severity. Each item: ")
-        append("`path:line` (line in the new version) - severity (hoch/mittel/niedrig) - problem and concrete fix. ")
-        append("Write the list in German. No introduction, no summary.\n")
+        append("Otherwise answer with ISSUES on the first line, followed by a Markdown list ordered by severity, ")
+        append("each item exactly in this form:\n")
+        append("- [severity] `path:line` – problem. **Vorschlag:** concrete fix\n")
+        append("severity is one of hoch, mittel, niedrig; line refers to the new version. ")
+        append("Write the list in German. No headings, no introduction, no summary.\n")
         if (!rules.isNullOrBlank()) append("\nProject rules (check the changes against them):\n").append(rules.take(8000))
     }
+
+    /** Schweregrade für Reviews; die Marker `[hoch]` usw. färbt der Chat ein (siehe MarkdownHtml). */
+    private const val SEVERITY_LEVELS_EN =
+        "Severity: hoch = wrong behavior in normal use, security problem or data loss; " +
+            "mittel = real bug in an edge case or a clear inconsistency between the changed files; " +
+            "niedrig = real but harmless flaw worth fixing (e.g. leftover debug output, misleading name).\n"
 }

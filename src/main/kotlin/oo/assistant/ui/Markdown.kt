@@ -109,9 +109,21 @@ object MarkdownHtml {
             val line = m.groupValues[2]
             "<a href=\"oo-file:$path${if (line.isNotEmpty()) ":$line" else ""}\">${m.value}</a>"
         }
+        html = severityLabels(html)
         // Erst Swing-Anpassungen (Task-Checkboxen sind <input>), dann alles Gefährliche entfernen
         return HtmlSanitizer.sanitize(swingFriendly(html))
     }
+
+    /** Review-Befunde: `- [hoch] …` am Anfang eines Listenpunkts wird zum farbigen Label (Klassen in [ChatTheme.css]). */
+    private fun severityLabels(html: String): String = SEVERITY.replace(html) { m ->
+        val level = m.groupValues[2].lowercase()
+        "${m.groupValues[1]}<span class=\"sev-$level\">&nbsp;${level.replaceFirstChar { it.uppercase() }}&nbsp;</span>&nbsp;"
+    }
+
+    private val SEVERITY = Regex(
+        "(<li>(?:<p>)?)\\s*(?:<strong>)?\\[(hoch|mittel|niedrig|vorbestehend)\\](?:</strong>)?\\s*(?:[-–:]\\s*)?",
+        RegexOption.IGNORE_CASE,
+    )
 
     /**
      * Passt HTML-Konstrukte an, die Swings HTML-Renderer schlecht darstellt: Tabellen ohne Zellabstand
