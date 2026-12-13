@@ -33,12 +33,15 @@ class AssistantConfigurable : BoundConfigurable("OO Assistant") {
     private lateinit var keyField: JBPasswordField
     private lateinit var testResult: javax.swing.JLabel
     private val smallModels = DefaultComboBoxModel<String>()
+    /** Eigenes Modell-Objekt: ein geteiltes ComboBoxModel hätte eine gemeinsame Auswahl. */
+    private val subagentModels = DefaultComboBoxModel<String>()
 
     override fun createPanel(): DialogPanel {
         val connection = CredentialsStore.loadFromEdt()
         url = connection.baseUrl
         key = connection.apiKey
         if (smallModels.size == 0) oo.assistant.llm.ModelCatalog.get().models.forEach { smallModels.addElement(it) }
+        if (subagentModels.size == 0) oo.assistant.llm.ModelCatalog.get().models.forEach { subagentModels.addElement(it) }
         return panel {
             group("LiteLLM-Verbindung") {
                 row("URL:") {
@@ -102,6 +105,21 @@ class AssistantConfigurable : BoundConfigurable("OO Assistant") {
                 }
                 row("Max. Zeichen pro Tool-Ergebnis:") { intTextField(2_000..200_000).bindIntText(s::maxToolResultChars) }
                 row { checkBox("Löschen/Verschieben von Dateien bestätigen").bindSelected(s::confirmDestructiveTools) }
+            }
+            group("Analyse-Modus (Sub-Agenten)") {
+                row("Modell der Sub-Agenten:") {
+                    comboBox(subagentModels).applyToComponent { isEditable = true }
+                        .bindItem({ s.subagentModel.orEmpty() }, { s.subagentModel = it.orEmpty() }).columns(COLUMNS_LARGE)
+                        .comment("Leer = Modell des Chats. Orchestrierung und Bericht laufen immer mit dem Chat-Modell.")
+                }
+                row("Max. Schritte je Sub-Agent:") {
+                    intTextField(5..200).bindIntText(s::subagentMaxIterations)
+                        .comment("Danach liefert der Sub-Agent ohne weitere Tools seinen Bericht.")
+                }
+                row("Max. gleichzeitig:") {
+                    intTextField(1..6).bindIntText(s::subagentParallelism)
+                        .comment("Mehr Parallelität ist schneller, trifft aber eher Rate-Limits des LiteLLM-Proxys.")
+                }
             }
             group("Zugriffsschutz (global)") {
                 row {
@@ -175,6 +193,10 @@ class AssistantConfigurable : BoundConfigurable("OO Assistant") {
             smallModels.removeAllElements()
             models.forEach { smallModels.addElement(it) }
             smallModels.selectedItem = selected
+            val subSelected = subagentModels.selectedItem
+            subagentModels.removeAllElements()
+            models.forEach { subagentModels.addElement(it) }
+            subagentModels.selectedItem = subSelected
         }.onFailure { e ->
             testResult.text = "✗ " + (e.message ?: e.javaClass.simpleName).take(200)
         }

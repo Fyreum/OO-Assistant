@@ -19,7 +19,11 @@ import oo.assistant.sandbox.ProjectSandbox
 import oo.assistant.sandbox.ToolInputException
 import oo.assistant.settings.AssistantSettingsState
 
-enum class ToolAccess { READ, WRITE }
+/**
+ * READ: in allen Modi; WRITE: nur Code-Modus; DELEGATE: startet Sub-Agenten, nur im Analyse-Modus
+ * (und nie innerhalb eines Sub-Agenten).
+ */
+enum class ToolAccess { READ, WRITE, DELEGATE }
 
 data class ToolResult(val text: String, val isError: Boolean = false, val summary: String? = null) {
     companion object {
@@ -41,6 +45,9 @@ interface AgentTool {
     val destructive: Boolean get() = false
 
     suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult
+
+    /** Obergrenze für das Ergebnis im Verlauf (Zeichen); Sub-Agenten liefern mehrere Berichte auf einmal. */
+    fun maxResultChars(settings: AssistantSettingsState): Int = settings.maxToolResultChars + 2000
 
     /** Kurzbeschreibung für die Tool-Karte im Chat. */
     fun describeCall(args: JsonObject): String = args.entries.take(2).joinToString(" ") { (_, v) ->
@@ -69,6 +76,10 @@ class ToolContext(
     val confirm: suspend (String) -> Boolean,
     /** Rückfrage an den Nutzer; wartet auf die Antwort (siehe [AskUserTool]). */
     val askUser: suspend (List<oo.assistant.chat.UserQuestion>) -> oo.assistant.chat.QuestionResponse = { oo.assistant.chat.QuestionResponse.Unavailable },
+    /** ID des laufenden Tool-Aufrufs (z. B. für Fortschrittsanzeigen). */
+    val callId: String = "",
+    /** Startet Sub-Agenten; `null` innerhalb eines Sub-Agenten (keine Verschachtelung). */
+    val subagents: oo.assistant.agent.SubagentLauncher? = null,
 )
 
 /**

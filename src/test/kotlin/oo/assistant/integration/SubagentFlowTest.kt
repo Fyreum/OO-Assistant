@@ -1,0 +1,270 @@
+package oo.assistant.integration
+
+import com.intellij.openapi.application.WriteAction
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.testFramework.HeavyPlatformTestCase
+import com.intellij.testFramework.PsiTestUtil
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import oo.assistant.agent.AgentEvent
+import oo.assistant.agent.AgentRunner
+import oo.assistant.agent.RunHost
+import oo.assistant.agent.RunOptions
+import oo.assistant.chat.ChatMessage
+import oo.assistant.chat.ChatMode
+import oo.assistant.chat.Conversation
+import oo.assistant.chat.QuestionResponse
+import oo.assistant.chat.Role
+import oo.assistant.chat.UserQuestion
+import oo.assistant.llm.LiteLlmClient
+import oo.assistant.llm.StreamAccumulator
+import oo.assistant.settings.AssistantSettings
+import oo.assistant.settings.LiteLlmConnection
+import oo.assistant.tools.ReadCache
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Analyse-Modus Ende-zu-Ende gegen einen Fake-LiteLLM-Server: Orchestrator ruft `run_subagents`, die Sub-Agenten
+ * laufen parallel mit eigenem Verlauf und liefern Berichte, der Orchestrator schreibt den Abschlussbericht.
+ */
+class SubagentFlowTest : HeavyPlatformTestCase() {
+
+    private lateinit var server: HttpServer
+    private lateinit var executor: ExecutorService
+    private val requests = CopyOnWriteArrayList<JsonObject>()
+    private val inFlightSubagents = AtomicInteger()
+    private val maxParallelSubagents = AtomicInteger()
+    private val settings get() = AssistantSettings.get()
+    private var savedParallelism = 0
+    private var savedSteps = 0
+    private var savedModel: String? = null
+
+    override fun runInDispatchThread(): Boolean = false
+
+    override fun setUp() {
+        super.setUp()
+        val base = Path.of(project.basePath!!)
+        Files.createDirectories(base)
+        val root = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(base)!!
+        WriteAction.runAndWait<Exception> { PsiTestUtil.addContentRoot(module, root) }
+        savedParallelism = settings.subagentParallelism
+        savedSteps = settings.subagentMaxIterations
+        savedModel = settings.subagentModel
+        settings.subagentParallelism = 2
+        settings.subagentMaxIterations = 5
+        settings.subagentModel = ""
+        executor = Executors.newCachedThreadPool()
+        server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = executor
+        server.createContext("/v1/chat/completions") { respond(it) }
+        server.start()
+    }
+
+    override fun tearDown() {
+        try {
+            settings.subagentParallelism = savedParallelism
+            settings.subagentMaxIterations = savedSteps
+            settings.subagentModel = savedModel
+            server.stop(0)
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        } catch (e: Throwable) {
+            addSuppressedException(e)
+        } finally {
+            super.tearDown()
+        }
+    }
+
+    fun testOrchestratorDelegatesToParallelSubagentsAndReports() = runBlocking {
+        val conv = conversation(ChatMode.ANALYZE)
+        val host = RecordingHost(conv)
+        AgentRunner(project, conv, ChatMode.ANALYZE, "test-model", ReadCache(), host, RunOptions(clientFactory = ::client)).run()
+
+        // Orchestrator: Tool-Aufruf + Abschlussbericht
+        val final = conv.messages.last()
+        assertEquals(Role.ASSISTANT, final.role)
+        assertTrue(final.content!!, final.content!!.startsWith("# Analyse: Checkout"))
+        val toolResult = conv.messages.single { it.role == Role.TOOL }
+        val text = toolResult.content!!
+        assertFalse(text, toolResult.isError)
+        assertTrue(text, text.contains("## Subagent 1/3: Preise (investigate"))
+        assertTrue(text, text.contains("Bericht zu Preise"))
+        assertTrue(text, text.contains("## Subagent 2/3: Webhook (verify"))
+        assertTrue(text, text.contains("Bericht zu Webhook"))
+        // Endlos-Sub-Agent: Schrittlimit → Abschlussantwort ohne Tools erzwungen
+        assertTrue(text, text.contains("## Subagent 3/3: Endlos (investigate, 5 tool calls)"))
+        assertTrue(text, text.contains("Abschluss nach Budget"))
+
+        // Sub-Agenten laufen parallel (höchstens 2 gleichzeitig) und mit demselben Präfix wie der Orchestrator
+        assertEquals(2, maxParallelSubagents.get())
+        val orchestratorRequest = requests.first { !isSubagent(it) }
+        val subagentRequests = requests.filter { isSubagent(it) }
+        assertTrue(subagentRequests.size >= 3)
+        for (r in subagentRequests) {
+            assertEquals(orchestratorRequest["tools"], r["tools"])
+            assertEquals(firstMessage(orchestratorRequest), firstMessage(r))
+        }
+        // Am Limit: genau eine Anfrage mit tool_choice "none"
+        val wrapUps = subagentRequests.filter { it["tool_choice"]?.jsonPrimitive?.contentOrNull == "none" }
+        assertEquals(1, wrapUps.size)
+
+        // Token der Sub-Agenten zählen zum Eltern-Chat (je Anfrage 10 + 5)
+        assertEquals(requests.size * 10, conv.usage.promptTokens)
+        // Fortschritt kam beim Tool-Aufruf an
+        val progress = host.events.filterIsInstance<AgentEvent.SubagentProgress>()
+        assertTrue(progress.isNotEmpty())
+        assertTrue(progress.all { it.callId == "call_orchestrator" })
+        assertTrue(progress.last().summary, progress.last().summary.startsWith("3/3 fertig"))
+    }
+
+    fun testDelegationIsRejectedOutsideAnalyzeMode() = runBlocking {
+        val conv = conversation(ChatMode.ASK)
+        AgentRunner(project, conv, ChatMode.ASK, "test-model", ReadCache(), RecordingHost(conv), RunOptions(clientFactory = ::client)).run()
+        val toolResult = conv.messages.single { it.role == Role.TOOL }
+        assertTrue(toolResult.isError)
+        assertTrue(toolResult.content!!, toolResult.content!!.contains("nur im Analyse-Modus"))
+        assertTrue(requests.none { isSubagent(it) })
+    }
+
+    // ------------------------------------------------------------------ Fake-Server
+
+    private fun respond(exchange: HttpExchange) {
+        try {
+            val body = StreamAccumulator.json.parseToJsonElement(exchange.requestBody.use { it.readBytes() }.toString(StandardCharsets.UTF_8)).jsonObject
+            requests += body
+            val lines = if (isSubagent(body)) subagentAnswer(body) else orchestratorAnswer(body)
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.use { out ->
+                for (line in lines + usageLine() + "[DONE]") out.write("data: $line\n\n".toByteArray(StandardCharsets.UTF_8))
+            }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { exchange.close() }
+        }
+    }
+
+    private fun orchestratorAnswer(body: JsonObject): List<String> {
+        val messages = body["messages"]!!.jsonArray
+        if (messages.any { it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "tool" }) {
+            return listOf(textChunk("# Analyse: Checkout\n\n## Zusammenfassung\nfertig"), finish("stop"))
+        }
+        val args = buildJsonObject {
+            putJsonArray("tasks") {
+                add(task("Preise", "investigate"))
+                add(task("Webhook", "verify"))
+                add(task("Endlos", "investigate"))
+            }
+        }
+        return listOf(toolCallChunk("call_orchestrator", "run_subagents", args.toString()), finish("tool_calls"))
+    }
+
+    private fun subagentAnswer(body: JsonObject): List<String> {
+        val current = inFlightSubagents.incrementAndGet()
+        maxParallelSubagents.accumulateAndGet(current) { a, b -> maxOf(a, b) }
+        try {
+            Thread.sleep(150)
+            val brief = brief(body)
+            val title = Regex("# Task \\d+/\\d+: (.+)").find(brief)!!.groupValues[1]
+            if (title == "Endlos") {
+                if (body["tool_choice"]?.jsonPrimitive?.contentOrNull == "none") {
+                    return listOf(textChunk("## Ergebnis\nAbschluss nach Budget"), finish("stop"))
+                }
+                val n = body["messages"]!!.jsonArray.size
+                return listOf(toolCallChunk("call_$n", "get_open_editors", "{}"), finish("tool_calls"))
+            }
+            return listOf(textChunk("## Ergebnis\nBericht zu $title"), finish("stop"))
+        } finally {
+            inFlightSubagents.decrementAndGet()
+        }
+    }
+
+    private fun isSubagent(body: JsonObject) = brief(body).contains("mode: SUBAGENT")
+
+    /** Erste Nutzernachricht (bei Sub-Agenten das Briefing). */
+    private fun brief(body: JsonObject): String = body["messages"]!!.jsonArray
+        .map { it.jsonObject }
+        .firstOrNull { it["role"]?.jsonPrimitive?.contentOrNull == "user" }
+        ?.get("content")?.let { c -> (c as? JsonArray)?.joinToString { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull.orEmpty() } ?: c.jsonPrimitive.content }
+        .orEmpty()
+
+    private fun firstMessage(body: JsonObject) = body["messages"]!!.jsonArray.first()
+
+    private fun task(title: String, kind: String) = buildJsonObject {
+        put("title", title)
+        put("kind", kind)
+        put("instructions", "Prüfe $title")
+    }
+
+    private fun textChunk(text: String) = buildJsonObject {
+        putJsonArray("choices") { add(buildJsonObject { put("index", 0); putJsonObject("delta") { put("content", text) } }) }
+    }.toString()
+
+    private fun toolCallChunk(id: String, name: String, arguments: String) = buildJsonObject {
+        putJsonArray("choices") {
+            add(buildJsonObject {
+                put("index", 0)
+                putJsonObject("delta") {
+                    put("tool_calls", buildJsonArray {
+                        add(buildJsonObject {
+                            put("index", 0)
+                            put("id", id)
+                            put("type", "function")
+                            putJsonObject("function") { put("name", name); put("arguments", arguments) }
+                        })
+                    })
+                }
+            })
+        }
+    }.toString()
+
+    private fun finish(reason: String) = buildJsonObject {
+        putJsonArray("choices") { add(buildJsonObject { put("index", 0); putJsonObject("delta") {}; put("finish_reason", reason) }) }
+    }.toString()
+
+    private fun usageLine() = buildJsonObject {
+        putJsonArray("choices") {}
+        putJsonObject("usage") { put("prompt_tokens", 10); put("completion_tokens", 5) }
+    }.toString()
+
+    // ------------------------------------------------------------------ Hilfen
+
+    private fun client() = LiteLlmClient(LiteLlmConnection("http://127.0.0.1:${server.address.port}", "test-key"))
+
+    private fun conversation(mode: ChatMode) = Conversation(model = "test-model", mode = mode, frozenContext = "# Project context\nName: shop").apply {
+        messages += ChatMessage(Role.USER, content = "<context>\nmode: ${mode.name}\n</context>\n\nAnalysiere den Checkout.", mode = mode)
+    }
+
+    /** Wie der ChatService: Nachrichten landen im Verlauf, Ereignisse werden mitgeschrieben. */
+    private class RecordingHost(private val conversation: Conversation) : RunHost {
+        val events = CopyOnWriteArrayList<AgentEvent>()
+        override fun append(message: ChatMessage) {
+            synchronized(conversation) { conversation.messages += message }
+        }
+        override fun emit(event: AgentEvent) {
+            events += event
+        }
+        override fun persist() {}
+        override suspend fun askUser(questions: List<UserQuestion>): QuestionResponse = QuestionResponse.Unavailable
+    }
+}

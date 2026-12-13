@@ -43,6 +43,10 @@ class PromptBuilder(
         previousBreakpoint: Int?,
         /** LiteLLM `reasoning_effort` (z. B. "high"); null = Vorgabe des Modells. */
         reasoningEffort: String? = null,
+        /** `tool_choice`: "auto" (Standard) oder "none" (Abschlussantwort erzwingen, Tools bleiben für den Cache definiert). */
+        toolChoice: String = "auto",
+        /** OpenAI `prompt_cache_key`; Sub-Agenten nutzen den Schlüssel des Eltern-Chats (gleicher Präfix). */
+        cacheKey: String = conversation.id,
     ): Built {
         val anthropic = cacheMode == CacheMode.ANTHROPIC
         val messages = mutableListOf<JsonObject>()
@@ -76,11 +80,11 @@ class PromptBuilder(
             put("messages", JsonArray(messages))
             if (tools.isNotEmpty()) {
                 put("tools", tools)
-                put("tool_choice", "auto")
+                put("tool_choice", toolChoice)
             }
             put("max_tokens", maxTokens)
             if (reasoningEffort != null) put("reasoning_effort", reasoningEffort)
-            if (cacheMode == CacheMode.OPENAI) put("prompt_cache_key", "oo-" + conversation.id)
+            if (cacheMode == CacheMode.OPENAI) put("prompt_cache_key", "oo-" + cacheKey)
         }
         return Built(body, lastIndex)
     }

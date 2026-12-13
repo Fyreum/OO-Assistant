@@ -114,14 +114,19 @@ object MarkdownHtml {
         return HtmlSanitizer.sanitize(swingFriendly(html))
     }
 
-    /** Review-Befunde: `- [hoch] …` am Anfang eines Listenpunkts wird zum farbigen Label (Klassen in [ChatTheme.css]). */
+    /**
+     * Befunde: `[hoch]` am Anfang eines Listenpunkts, einer Überschrift oder eines Absatzes wird zum farbigen Label
+     * (Klassen in [ChatTheme.css]) – auch fett (`**[hoch]** …` bzw. `**[hoch] Titel**`; dann bleibt der Titel fett).
+     */
     private fun severityLabels(html: String): String = SEVERITY.replace(html) { m ->
-        val level = m.groupValues[2].lowercase()
-        "${m.groupValues[1]}<span class=\"sev-$level\">&nbsp;${level.replaceFirstChar { it.uppercase() }}&nbsp;</span>&nbsp;"
+        val level = m.groupValues[3].lowercase()
+        // `<strong>[hoch] Titel</strong>`: das öffnende Tag gehört zum Titel und muss erhalten bleiben
+        val reopen = if (m.groupValues[2].isNotEmpty() && m.groupValues[4].isEmpty()) "<strong>" else ""
+        "${m.groupValues[1]}<span class=\"sev-$level\">&nbsp;${level.replaceFirstChar { it.uppercase() }}&nbsp;</span>&nbsp;$reopen"
     }
 
     private val SEVERITY = Regex(
-        "(<li>(?:<p>)?)\\s*(?:<strong>)?\\[(hoch|mittel|niedrig|vorbestehend)\\](?:</strong>)?\\s*(?:[-–:]\\s*)?",
+        "(<li>(?:<p>)?|<h[1-6]>|<p>)\\s*(<strong>)?\\s*\\[(hoch|mittel|niedrig|vorbestehend)\\]\\s*(</strong>)?\\s*(?:[-–:]\\s*)?",
         RegexOption.IGNORE_CASE,
     )
 

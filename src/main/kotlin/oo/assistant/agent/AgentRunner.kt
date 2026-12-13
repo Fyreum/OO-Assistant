@@ -51,6 +51,25 @@ interface RunHost {
     suspend fun askUser(questions: List<UserQuestion>): QuestionResponse
 }
 
+/** Abweichungen eines Laufs vom normalen Chat (Sub-Agenten, Tests). */
+data class RunOptions(
+    /** Schrittlimit; `null` = Einstellung „Max. Schritte pro Lauf“. */
+    val maxIterations: Int? = null,
+    /**
+     * Am Schrittlimit nicht einfach anhalten, sondern diese Nachricht senden und eine Abschlussantwort ohne Tools
+     * erzwingen (`tool_choice: none`) – für Sub-Agenten, die immer einen Bericht liefern sollen.
+     */
+    val wrapUpPrompt: String? = null,
+    /** Schlüssel für den OpenAI-Prompt-Cache; `null` = ID des Chats. */
+    val cacheKey: String? = null,
+    /** Darf dieser Lauf Sub-Agenten starten (nur der Haupt-Agent, nie ein Sub-Agent selbst). */
+    val allowSubagents: Boolean = true,
+    /** Änderungen für das Review abschließen (Sub-Agenten ändern nichts). */
+    val trackChanges: Boolean = true,
+    /** Nur für Tests: eigener Client statt der gespeicherten Zugangsdaten. */
+    val clientFactory: (() -> LiteLlmClient)? = null,
+)
+
 /**
  * Agenten-Schleife: LLM ↔ Tools, bis das Modell ohne Tool-Calls antwortet, das Iterationslimit
  * erreicht ist oder der Nutzer abbricht.
@@ -62,14 +81,18 @@ class AgentRunner(
     private val model: String,
     private val readCache: ReadCache,
     private val host: RunHost,
+    private val options: RunOptions = RunOptions(),
 ) {
     private val settings = AssistantSettings.get()
     private val catalog = ModelCatalog.get()
     private var previousBreakpoint: Int? = null
+    /** Client des laufenden Laufs – Sub-Agenten verwenden ihn mit. */
+    private var client: LiteLlmClient? = null
 
     suspend fun run() {
         val runId = ++conversation.runCounter
-        val client = withContext(Dispatchers.IO) { LiteLlmClient.fromSettings() }
+        val client = options.clientFactory?.invoke() ?: withContext(Dispatchers.IO) { LiteLlmClient.fromSettings() }
+        this.client = client
         // MCP-Tools sollen schon im ersten Lauf nach dem IDE-Start dabei sein (kurz auf die Verbindung warten)
         if (McpSettings.servers().any { it.enabled }) McpManager.get().awaitReady(MCP_WAIT_MS)
         val tools = ToolRegistry.tools(project)
@@ -97,6 +120,9 @@ class AgentRunner(
         val window = ContextManager.Window(maxInput, maxOutput)
         var compactionFailures = 0
         var overflowRetried = false
+        val maxIterations = options.maxIterations ?: settings.maxIterations
+        /** Schrittlimit erreicht, Abschlussantwort ohne Tools angefordert ([RunOptions.wrapUpPrompt]). */
+        var wrappingUp = false
 
         suspend fun compactNow(): Boolean {
             val done = ContextManager.runCompaction(conversation, host, client, model, overhead, manual = false, runId = runId) != null
@@ -114,9 +140,14 @@ class AgentRunner(
             var iteration = 0
             while (true) {
                 iteration++
-                if (iteration > settings.maxIterations) {
-                    host.append(ChatMessage(Role.NOTICE, content = "Maximale Anzahl Agenten-Schritte (${settings.maxIterations}) erreicht. Mit „Weiter“ fortsetzen.", runId = runId, continueHint = true))
-                    break
+                if (iteration > maxIterations && !wrappingUp) {
+                    val wrapUp = options.wrapUpPrompt
+                    if (wrapUp == null) {
+                        host.append(ChatMessage(Role.NOTICE, content = "Maximale Anzahl Agenten-Schritte ($maxIterations) erreicht. Mit „Weiter“ fortsetzen.", runId = runId, continueHint = true))
+                        break
+                    }
+                    wrappingUp = true
+                    host.append(ChatMessage(Role.USER, content = wrapUp, runId = runId))
                 }
                 if (settings.autoCompact && compactionFailures < ContextManager.MAX_CONSECUTIVE_FAILURES &&
                     ContextManager.needsCompaction(conversation, window, settings.compactionThresholdPercent, overhead)
@@ -126,7 +157,11 @@ class AgentRunner(
                     }
                 }
 
-                val built = builder.build(conversation, model, toolDefinitions, maxOutput, previousBreakpoint, reasoningEffort)
+                val built = builder.build(
+                    conversation, model, toolDefinitions, maxOutput, previousBreakpoint, reasoningEffort,
+                    toolChoice = if (wrappingUp) "none" else "auto",
+                    cacheKey = options.cacheKey ?: conversation.id,
+                )
                 host.emit(AgentEvent.StreamStarted)
                 val streamed = StringBuilder()
                 // Gedrosselt: jedes Event kopiert den Gesamttext und landet im EDT – pro Delta wäre das O(n²)
@@ -184,6 +219,13 @@ class AgentRunner(
                     }
                     break
                 }
+                if (wrappingUp) {
+                    // Trotz tool_choice "none" Tool-Aufrufe: nicht mehr ausführen, Lauf beenden
+                    answerPending(toolCalls, runId, "Nicht ausgeführt: Schrittbudget erschöpft.")
+                    pendingCalls = emptyList()
+                    host.append(ChatMessage(Role.NOTICE, content = "Schrittbudget erschöpft, keine Abschlussantwort erhalten.", runId = runId, isError = true))
+                    break
+                }
 
                 val results = executeToolCalls(toolCalls, toolsByName, runId, changes, sandbox, truncatedIds, maxOutput)
                 val injected = if (fileRules.isEmpty()) mutableSetOf() else RuleInjection.injectedNames(conversation).toMutableSet()
@@ -210,7 +252,7 @@ class AgentRunner(
             host.append(ChatMessage(Role.NOTICE, content = "Interner Fehler: ${e.message ?: e.javaClass.simpleName}", runId = runId, isError = true))
         } finally {
             withContext(kotlinx.coroutines.NonCancellable) {
-                changes.finishRun()
+                if (options.trackChanges) changes.finishRun()
                 host.persist()
             }
         }
@@ -281,16 +323,20 @@ class AgentRunner(
         }
         if (tool == null) return finish(call, number, ToolResult.error("Unbekanntes Tool '${call.name}'."))
         host.emit(AgentEvent.ToolStarted(call, tool.describeCall(args)))
-        if (tool.access !in mode.allowed) {
-            return finish(call, number, ToolResult.error(
-                "Tool '${tool.name}' ist im Modus ${mode.label} nicht erlaubt (nur lesend). " +
-                    "Beschreibe die Änderung stattdessen oder schlage dem Nutzer den Code-Modus vor.",
-            ))
+        if (tool.access !in mode.allowed || (tool.access == ToolAccess.DELEGATE && !options.allowSubagents)) {
+            return finish(call, number, ToolResult.error(accessDenied(tool)), tool)
         }
+        val runClient = client
         val ctx = ToolContext(
             project = project, sandbox = sandbox, changes = changes, runId = runId, conversationId = conversation.id,
             settings = settings, readCache = readCache, callNumber = number, confirm = ::confirm,
             askUser = { host.askUser(it) },
+            callId = call.id,
+            subagents = if (tool.access == ToolAccess.DELEGATE && runClient != null) {
+                SubagentLauncher(project, conversation, model, host, call.id, runClient)
+            } else {
+                null
+            },
         )
         val result = try {
             tool.execute(ctx, args)
@@ -306,7 +352,18 @@ class AgentRunner(
             LOG.warn("Tool ${tool.name} fehlgeschlagen", e)
             ToolResult.error("Fehler in ${tool.name}: ${e.message ?: e.javaClass.simpleName}")
         }
-        return finish(call, number, result)
+        return finish(call, number, result, tool)
+    }
+
+    private fun accessDenied(tool: AgentTool): String = when (tool.access) {
+        ToolAccess.DELEGATE -> if (options.allowSubagents) {
+            "Tool '${tool.name}' gibt es nur im Analyse-Modus (aktuell: ${mode.label}). Arbeite selbst mit den lesenden Tools " +
+                "oder schlage dem Nutzer den Analyse-Modus vor."
+        } else {
+            "Tool '${tool.name}' ist für Sub-Agenten nicht verfügbar. Bearbeite deine Aufgabe selbst mit den lesenden Tools."
+        }
+        else -> "Tool '${tool.name}' ist im Modus ${mode.label} nicht erlaubt (nur lesend). " +
+            "Beschreibe die Änderung stattdessen oder schlage dem Nutzer den Code-Modus vor."
     }
 
     /**
@@ -339,8 +396,9 @@ class AgentRunner(
     private fun isCompleteArguments(arguments: String): Boolean =
         arguments.isNotBlank() && runCatching { StreamAccumulator.json.parseToJsonElement(arguments) is JsonObject }.getOrDefault(false)
 
-    private fun finish(call: ToolCall, number: Int, result: ToolResult): ToolResult {
-        val text = "[#$number] " + ToolSupport.truncate(result.text, settings.maxToolResultChars + 2000)
+    private fun finish(call: ToolCall, number: Int, result: ToolResult, tool: AgentTool? = null): ToolResult {
+        val limit = tool?.maxResultChars(settings) ?: (settings.maxToolResultChars + 2000)
+        val text = "[#$number] " + ToolSupport.truncate(result.text, limit)
         val final = result.copy(text = text)
         host.emit(AgentEvent.ToolFinished(call, final))
         return final

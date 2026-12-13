@@ -620,6 +620,7 @@ class ComposerPanel(
         ChatMode.ASK -> "Fragen zum Code, nur lesend"
         ChatMode.PLAN -> "Umsetzungsplan erstellen, nur lesend"
         ChatMode.CODE -> "Änderungen umsetzen, mit Review"
+        ChatMode.ANALYZE -> "Gründliche Analyse mit Sub-Agenten, nur lesend"
     }
 
     companion object {

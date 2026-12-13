@@ -12,6 +12,8 @@ enum class ChatMode(val label: String, val allowed: Set<ToolAccess>) {
     ASK("Ask", setOf(ToolAccess.READ)),
     PLAN("Plan", setOf(ToolAccess.READ)),
     CODE("Code", setOf(ToolAccess.READ, ToolAccess.WRITE)),
+    /** Gründliche Analyse: liest nur, verteilt Teilaufgaben an Sub-Agenten ([ToolAccess.DELEGATE]). */
+    ANALYZE("Analyse", setOf(ToolAccess.READ, ToolAccess.DELEGATE)),
     ;
 
     override fun toString(): String = label

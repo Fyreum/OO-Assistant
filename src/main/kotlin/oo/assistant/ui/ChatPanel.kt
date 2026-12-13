@@ -43,6 +43,7 @@ import oo.assistant.chat.EditorContext
 import oo.assistant.chat.Role
 import oo.assistant.chat.UserQuestions
 import oo.assistant.tools.AskUserTool
+import oo.assistant.tools.RunSubagentsTool
 import oo.assistant.llm.ModelCatalog
 import oo.assistant.llm.ReasoningSupport
 import oo.assistant.llm.StreamAccumulator
@@ -671,7 +672,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 messages.add(view)
             }
             Role.ASSISTANT -> {
-                val view = streamingView ?: AssistantMessageView(project) { implementPlan() }.also { messages.add(it) }
+                val view = streamingView ?: AssistantMessageView(project, { implementPlan() }, { ReportExport.save(project, it) }).also { messages.add(it) }
                 streamingView = null
                 pendingStreamText = null
                 view.finish(msg)
@@ -683,9 +684,14 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                         questionLogs[call.id] = QuestionLogView(questions).also { messages.add(it) }
                         continue
                     }
-                    // Aufeinanderfolgende Tool-Aufrufe (auch über mehrere Antworten ohne Text) landen in einer Gruppe
-                    val group = messages.components.lastOrNull { it.isVisible } as? ToolGroupView
-                        ?: ToolGroupView().also { messages.add(it) }
+                    // Aufeinanderfolgende Tool-Aufrufe (auch über mehrere Antworten ohne Text) landen in einer Gruppe;
+                    // Sub-Agenten bekommen eine eigene, aufgeklappte Karte mit Live-Fortschritt
+                    val group = if (call.name == RunSubagentsTool.NAME) {
+                        ToolGroupView(dedicated = true).also { messages.add(it) }
+                    } else {
+                        (messages.components.lastOrNull { it.isVisible } as? ToolGroupView)?.takeUnless { it.dedicated }
+                            ?: ToolGroupView().also { messages.add(it) }
+                    }
                     group.add(call, describe(call), toolIcon(call))
                     toolOwners[call.id] = group
                 }
@@ -736,6 +742,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         if (!path.isNullOrBlank()) return FileIcons.forPath(project, path, isDirectory = call.name == "list_directory")
         val name = call.name
         return when {
+            name == RunSubagentsTool.NAME -> AllIcons.Actions.Find
             name.startsWith("search") || name.startsWith("find") -> AllIcons.Actions.Search
             name.startsWith("go_to") -> AllIcons.Actions.Forward
             name.startsWith("vcs") -> AllIcons.Vcs.Branch
@@ -777,7 +784,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 // Wiederholte Anfrage (z. B. nach Komprimierung): leere Ansicht des Fehlversuchs entfernen
                 streamingView?.let { if (pendingStreamText.isNullOrBlank()) messages.remove(it) }
                 pendingStreamText = null
-                val view = AssistantMessageView(project) { implementPlan() }
+                val view = AssistantMessageView(project, { implementPlan() }, { ReportExport.save(project, it) })
                 streamingView = view
                 messages.add(view)
                 messages.revalidate()
@@ -791,6 +798,11 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             is AgentEvent.ToolFinished -> {
                 toolOwners[event.call.id]?.setResult(event.call.id, event.result)
                 questionLogs[event.call.id]?.setResult(event.result)
+                scrollToBottom()
+            }
+            is AgentEvent.SubagentProgress -> {
+                toolOwners[event.callId]?.setProgress(event.callId, event.summary, event.details)
+                if (running) composer.statusLabel.text = "Sub-Agenten: " + event.summary
                 scrollToBottom()
             }
             is AgentEvent.QuestionAsked -> showQuestion(event.question)

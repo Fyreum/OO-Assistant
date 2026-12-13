@@ -23,6 +23,11 @@ sealed interface AgentEvent {
     data class QuestionAsked(val question: PendingQuestion) : AgentEvent
     /** Rückfrage beantwortet, übersprungen oder abgebrochen. */
     data class QuestionClosed(val id: String) : AgentEvent
+    /**
+     * Fortschritt der Sub-Agenten eines `run_subagents`-Aufrufs ([callId]): [summary] für die Statuszeile,
+     * [details] eine Zeile je Sub-Agent.
+     */
+    data class SubagentProgress(val callId: String, val summary: String, val details: String) : AgentEvent
     /** Modus des aktuellen Chats wurde geändert (z. B. durch „Auswahl erklären“). */
     data class ModeChanged(val mode: ChatMode) : AgentEvent
 }

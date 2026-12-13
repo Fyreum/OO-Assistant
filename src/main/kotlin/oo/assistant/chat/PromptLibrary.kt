@@ -39,12 +39,12 @@ data class PromptCommand(
  * Prompt-Bibliothek für Slash-Befehle und Editor-Aktionen.
  *
  * - Eingebaute Befehle (`/explain`, `/tests`, `/docs`, `/refactor`, `/review`, `/fix`, `/analyze`,
- *   `/review-changes`, `/explain-commit`, `/pr-description`)
+ *   `/review-changes`, `/explain-commit`, `/pr-description`, `/audit`)
  * - Nutzer-Prompts: `<IDE-Konfiguration>/oo-assistant/prompts/<name>.md`
  * - Projekt-Prompts: `.oo-assistant/prompts/<name>.md` (teilbar über das Repository, für den Agenten schreibgeschützt)
  *
  * Gleichnamige Prompts überschreiben in der Reihenfolge eingebaut < Nutzer < Projekt. Frontmatter (optional):
- * `description: …`, `mode: ask|plan|code`. Im Text steht `$ARGUMENTS` für den Text hinter dem Befehl;
+ * `description: …`, `mode: ask|plan|code|analyze`. Im Text steht `$ARGUMENTS` für den Text hinter dem Befehl;
  * fehlt der Platzhalter, wird der Text angehängt.
  */
 object PromptLibrary {
@@ -184,7 +184,24 @@ object PromptLibrary {
         PromptCommand.Source.BUILTIN,
     )
 
-    val BUILTIN: List<PromptCommand> = listOf(EXPLAIN, TESTS, DOCS, REFACTOR, REVIEW, FIX, ANALYZE, REVIEW_CHANGES, EXPLAIN_COMMIT, PR_DESCRIPTION)
+    val AUDIT = PromptCommand(
+        "audit", "Gründliche Analyse mit Sub-Agenten", ChatMode.ANALYZE,
+        """
+        Analysiere gründlich: ${PromptCommand.ARGUMENTS}
+        (Fehlt das Ziel, frag mit ask_user nach dem Bereich, z. B. einem Ablauf, Feature oder Modul.)
+
+        Erfasse Architektur und Ablauf und suche Schwachstellen und Lücken. Prüfe je nach Bereich insbesondere:
+        - Sicherheit: Eingabevalidierung, Autorisierung (Zugriff auf fremde Objekte über IDs), CSRF, Injection, vom Client
+          manipulierbare Werte, Umgang mit Geheimnissen und personenbezogenen Daten (auch in Logs und Mails)
+        - Korrektheit: Geschäftsregeln, Berechnungen (Rundung, Währung, Steuern), Zustandsübergänge, Randfälle
+        - Nebenläufigkeit und Robustheit: doppelte Requests, Race Conditions, Idempotenz, Transaktionen und Rollback,
+          Fehlerbehandlung bei externen Diensten (Timeouts, Retries, unerwartete Antworten)
+        - Architektur: Verantwortlichkeiten, Kopplung, Duplikate, Testbarkeit, fehlende Tests für kritische Pfade
+        """.trimIndent(),
+        PromptCommand.Source.BUILTIN,
+    )
+
+    val BUILTIN: List<PromptCommand> = listOf(EXPLAIN, TESTS, DOCS, REFACTOR, REVIEW, FIX, ANALYZE, REVIEW_CHANGES, EXPLAIN_COMMIT, PR_DESCRIPTION, AUDIT)
 
     /** `/name rest` → (name, rest); `null`, wenn kein Befehl. */
     fun parse(input: String): Pair<String, String>? {
@@ -265,6 +282,7 @@ object PromptLibrary {
             "ask" -> ChatMode.ASK
             "plan" -> ChatMode.PLAN
             "code" -> ChatMode.CODE
+            "analyze", "analyse" -> ChatMode.ANALYZE
             else -> null
         }
         val description = parsed.value("description") ?: body.lineSequence().first().take(80)
@@ -275,6 +293,7 @@ object PromptLibrary {
     fun template(name: String): String = """
         ---
         description: Kurzbeschreibung für die Befehlsliste
+        # mode: ask, plan, code oder analyze (gründliche Analyse mit Sub-Agenten)
         mode: ask
         ---
         Beschreibe hier die Aufgabe für den Assistenten. Aufruf im Chat mit /$name [Zusatztext].

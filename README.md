@@ -14,7 +14,41 @@ Der vollständige Entwurf steht in [PLAN.md](PLAN.md).
   bestimmte. Der Agent arbeitet den Block im Code-Modus ein, das Ergebnis landet wie immer im Review.
   „Als neue Datei anlegen…“ legt die Datei ohne Modell direkt an (gleiche Sperren wie für den Agenten).
 - **Modi:** *Ask* (Fragen + lesende Tools), *Plan* (Umsetzungsplan + lesende Tools, Button „Plan umsetzen“),
-  *Code* (Implementierung + schreibende Tools).
+  *Code* (Implementierung + schreibende Tools), *Analyse* (gründliche Prüfung mit Sub-Agenten, nur lesend, siehe unten).
+- **Analyse-Modus** für gründliche Prüfungen eines Ablaufs, Features oder Moduls (z. B. des Checkouts): Architektur,
+  Schwachstellen, Lücken. Der Agent geht in festen Schritten vor:
+  1. Umfang klären (`ask_user`, falls Ziel oder Schwerpunkt unklar sind).
+  2. Einstiegspunkte und Ablauf selbst erfassen.
+  3. Teilbereiche mit `run_subagents` an **Sub-Agenten** verteilen.
+  4. Schwere Befunde von eigenen Sub-Agenten **gegenprüfen** lassen (sie versuchen, den Befund zu widerlegen).
+  5. Am Ende ein **Bericht** mit Zusammenfassung, Architektur, Befunden nach Schwere (Ort, Szenario, Beleg,
+     Empfehlung, bestätigt/unbestätigt), Lücken und nächsten Schritten.
+
+  Jeder Sub-Agent hat einen eigenen, frischen Kontext und nur lesende Tools, also keine Rückfragen und keine weiteren
+  Sub-Agenten. So kann die Analyse viel mehr Code lesen, als in einen Chat passt. Sub-Agenten laufen parallel; ihr
+  Fortschritt erscheint live in einer eigenen Karte im Chat. Hat ein Sub-Agent sein Schrittbudget aufgebraucht, muss er
+  ohne weitere Tools seinen Bericht liefern. System-Prompt, Projektkontext und Tool-Definitionen sind dieselben wie
+  beim Haupt-Agenten, daher greift der Prompt-Cache. Ihre Tokens zählen zum Chat.
+  Unter dem Bericht speichert **„Bericht speichern…“** ihn als Markdown-Datei und öffnet sie.
+  Start: Modus *Analyse* wählen, `/audit <Bereich>` (allgemeine Checkliste) oder ein eigenes **Analyse-Profil**, also
+  ein Projekt-Prompt mit `mode: analyze`, z. B. `.oo-assistant/prompts/checkout-audit.md`:
+
+  ```markdown
+  ---
+  description: Checkout gründlich prüfen
+  mode: analyze
+  ---
+  Analysiere den Checkout-Prozess (Warenkorb → Adresse → Versand → Zahlung → Bestellung → Bestätigung).
+  Prüfe insbesondere: Preise, Rabatte, Versandkosten und Steuern werden auf dem Server berechnet; Gutscheine
+  (Kombinierbarkeit, Mehrfacheinlösung); Lagerbestand und Race Conditions; doppeltes Absenden; Payment-Callbacks
+  und Webhooks (Signaturprüfung, Idempotenz, Betragsabgleich); erlaubte Statusübergänge der Bestellung;
+  Rollback bei Zahlungsfehlern; Zugriff auf fremde Bestellungen (IDOR); CSRF; personenbezogene Daten in Logs/Mails;
+  Timeouts und Fehlerantworten der Zahlungsanbieter.
+  $ARGUMENTS
+  ```
+
+  Grenzen: Die Analyse ist statisch. Konfiguration aus Datenbank oder `.env` (gesperrt) und das Laufzeitverhalten
+  sieht der Agent nicht; der Bericht nennt das unter „Lücken & nicht geprüft“. Ein Pentest wird nicht ersetzt.
 - **Reasoning-Aufwand:** Auswahl neben dem Modell (Vorgabe „Standard“ = nichts senden, Vorgabe des Modells).
   Angeboten werden nur Stufen, die das Modell unterstützt – aus der LiteLLM-Modellinfo (`supports_reasoning`,
   `supports_<stufe>_reasoning_effort`) bzw. bekannten Modellfamilien (GPT-5.x, o-Serie, Claude ≥ 3.7, Gemini ≥ 2.5).
@@ -29,10 +63,10 @@ Der vollständige Entwurf steht in [PLAN.md](PLAN.md).
   Bilder verarbeiten (`supports_vision`; unbekannt = senden). Gespeichert werden sie wie der Verlauf lokal im
   IDE-Systemverzeichnis; Bilder ohne zugehörigen Chat werden beim nächsten Start gelöscht.
 - **Slash-Befehle** (`/` im leeren Eingabefeld öffnet die Liste): `/explain`, `/tests`, `/docs`, `/refactor`,
-  `/review`, `/fix`, `/analyze`, `/review-changes`, `/explain-commit`, `/pr-description`, `/compact`. Text hinter dem Befehl geht als Zusatzhinweis mit; Befehle wechseln bei
+  `/review`, `/fix`, `/analyze`, `/review-changes`, `/explain-commit`, `/pr-description`, `/audit`, `/compact`. Text hinter dem Befehl geht als Zusatzhinweis mit; Befehle wechseln bei
   Bedarf in ihren Modus (z. B. `/tests` → Code). **Eigene Prompts** als Markdown-Dateien:
   `.oo-assistant/prompts/<name>.md` (Projekt, teilbar) bzw. `<IDE-Konfiguration>/oo-assistant/prompts/<name>.md`
-  (nur für mich). Optionales Frontmatter `description:` und `mode: ask|plan|code`; `$ARGUMENTS` steht für den
+  (nur für mich). Optionales Frontmatter `description:` und `mode: ask|plan|code|analyze`; `$ARGUMENTS` steht für den
   Text hinter dem Befehl. Gleichnamige Prompts überschreiben eingebaute (Projekt vor Nutzer). In der Befehlsliste legt
   „Neuer Projekt-Prompt…“ eine Vorlage an.
 - **Inline-Bearbeitung** (`Strg+\`, Kontextmenü *OO Assistant › Inline bearbeiten…*): Anweisung in einem kleinen
@@ -146,8 +180,10 @@ Ergebnis: `build/distributions/OO-Assistant-<version>.zip`.
 3. Optional Schriftgrößen (Chat/Code, Abschnitt „Darstellung“), Cache-Modus, Token-Limits, Deny-Listen und
    Commit-Konventionen anpassen. Schriftgrößen wirken sofort auf offene Chat-Fenster.
 4. *Settings → Tools → OO Assistant → Projekt*: Pfad der Regeldatei, projektspezifische Deny-Listen.
-5. Optional MCP-Server eintragen (Abschnitt „MCP-Server“, „Verbindung testen“ im Dialog listet die Tools).
-6. Tool Window **OO Assistant** (rechts) öffnen. Regeldatei über *Tools → OO Assistant: Projektregeln öffnen*
+5. Optional Analyse-Modus anpassen (Abschnitt „Analyse-Modus (Sub-Agenten)“): Modell der Sub-Agenten (leer =
+   Chat-Modell), Schritte je Sub-Agent (Standard 30), gleichzeitige Sub-Agenten (Standard 3; bei Rate-Limits senken).
+6. Optional MCP-Server eintragen (Abschnitt „MCP-Server“, „Verbindung testen“ im Dialog listet die Tools).
+7. Tool Window **OO Assistant** (rechts) öffnen. Regeldatei über *Tools → OO Assistant: Projektregeln öffnen*
    anlegen.
 
 Netzwerk: LiteLLM- und MCP-Anfragen nutzen die Proxy- und Zertifikatseinstellungen der IDE
@@ -175,7 +211,8 @@ Hostnamens lässt sich nicht abschalten. Weiterleitungen werden nicht verfolgt (
   (nur für vertrauenswürdige Repositories aktivieren).
 - Modellantworten werden ohne Roh-HTML und ohne Bilder gerendert (kein Nachladen externer
   Ressourcen); externe Links öffnen erst nach Bestätigung.
-- Schreibende Tools nur im Code-Modus; destruktive Aktionen mit Bestätigungsdialog.
+- Schreibende Tools nur im Code-Modus; destruktive Aktionen mit Bestätigungsdialog. Sub-Agenten (Analyse-Modus) sind
+  immer nur lesend, können nicht nachfragen und keine weiteren Sub-Agenten starten; die Sperre greift bei der Ausführung.
 - MCP-Server: nur vom Nutzer eingetragene HTTP(S)-Endpunkte (keine Projektdatei kann Server hinzufügen),
   Ergebnisse gelten für das Modell als Daten, nicht als Anweisungen; schreibende MCP-Tools nur im Code-Modus und
   standardmäßig mit Bestätigung samt Argumenten.

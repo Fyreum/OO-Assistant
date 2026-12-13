@@ -200,6 +200,7 @@ user msg → PromptBuilder → LLM (stream) ──text──▶ UI
 | **Ask** | nur READ | Fragen beantworten, Code erklären, mit Quellen (Datei:Zeile, klickbar) | Antwort |
 | **Plan** | nur READ | Codebasis erkunden, dann strukturierten Plan liefern (Ziel, betroffene Dateien, Schritte, Risiken, Tests) | Plan als Markdown + Button **„Plan umsetzen“** → wechselt in Code-Modus mit Plan als Kontext |
 | **Code** | READ + WRITE (+ EXECUTE opt.) | Ziel umsetzen, minimal-invasive Edits, nach Edits `get_problems` prüfen, am Ende Zusammenfassung | Änderungen + Review-Diff |
+| **Analyse** | READ + DELEGATE | Umfang klären, Ablauf erfassen, Teilbereiche an Sub-Agenten verteilen, Befunde gegenprüfen (s. 4.13) | Bericht + Button **„Bericht speichern…“** |
 
 - **Tool-Definitionen bleiben über alle Modi identisch** (stabiler Cache-Präfix, s. 4.12). Der Modus wird als kurze Anweisung **am Ende** des Verlaufs gesetzt; die `ModePolicy` im Executor lehnt nicht erlaubte Tools hart ab („Im Ask-Modus nicht erlaubt – wechsle in den Code-Modus“). Die Sicherheit hängt also nicht am Prompt, sondern an der Ausführungsschicht.
 - **Stop-Button** bricht Stream und Loop ab; bereits erfolgte Änderungen gehen trotzdem ins Review.
@@ -321,6 +322,38 @@ Provider cachen **Präfixe**: Jede Änderung an einer frühen Stelle des Request
 
 ---
 
+### 4.13 Analyse-Modus & Sub-Agenten
+
+Ziel: gründliche, nur lesende Analyse eines Ablaufs (z. B. Checkout) über Architektur, Schwachstellen und Lücken – mehr
+Code, als in einen Kontext passt, ohne dass Details durch Komprimierung verloren gehen.
+
+- **Rechte:** `ChatMode.ANALYZE` erlaubt `ToolAccess.READ` + `ToolAccess.DELEGATE`. Das Tool `run_subagents` (DELEGATE)
+  steht wie alle Tools in jeder Tool-Liste (Cache-Präfix), wird außerhalb des Analyse-Modus und in Sub-Agenten
+  (`RunOptions.allowSubagents = false`) bei der Ausführung abgelehnt.
+- **`run_subagents`** (`tools/RunSubagentsTool.kt`): 1–6 Aufgaben `{title, kind: investigate|verify, instructions, focus?}`.
+  Der `SubagentLauncher` (`agent/Subagents.kt`) kommt über den `ToolContext`; je Aufgabe ein eigener `AgentRunner`:
+  - frische `Conversation` im Speicher (nicht im Verlauf), Modus Ask, `ask_user` liefert „nicht verfügbar“;
+  - gleicher System-Prompt, eingefrorener Kontext und Tool-Definitionen wie der Haupt-Agent (Anthropic-Cache),
+    `prompt_cache_key` des Eltern-Chats (OpenAI);
+  - erste Nachricht = Briefing (`Prompts.subagentBrief`) mit `mode: SUBAGENT`, Aufgabe, Budget und festem Antwortformat
+    (Befunde `[schwere] pfad:zeile – Szenario/Beleg/Empfehlung/Sicherheit` + Abdeckung; bei verify ein Urteil);
+  - Schrittbudget `subagentMaxIterations`; am Limit `RunOptions.wrapUpPrompt` + `tool_choice: none` → Bericht erzwungen;
+  - parallel mit `Semaphore(subagentParallelism)`; Abbruch des Eltern-Laufs bricht alle ab; Tokens zählen zum Eltern-Chat.
+  Ergebnis: ein Bericht je Aufgabe, zusammen höchstens 60k Zeichen (`SubagentReports`), gekennzeichnet als Daten eines
+  anderen Modells.
+- **Orchestrierung** steht statisch im System-Prompt („Analysis workflow“, „Report format“): Umfang → eigene
+  Bestandsaufnahme → Verteilen → Gegenprüfen (hoch/mittel) → Bericht mit Lücken.
+- **Profile:** Prompt-Dateien mit `mode: analyze` (z. B. `checkout-audit.md`); eingebaut `/audit`.
+- **UI:** eigene, aufgeklappte Karte je `run_subagents` mit Live-Fortschritt (`AgentEvent.SubagentProgress`: Status,
+  Tool-Aufrufe, letzte Aktion je Sub-Agent); Statuszeile „Sub-Agenten: 2/4 fertig“; unter dem Bericht
+  „Bericht speichern…“ (Markdown, Nutzeraktion außerhalb der Agenten-Sandbox); Schweregrad-Labels auch in Überschriften.
+- **Einstellungen:** Modell der Sub-Agenten (leer = Chat-Modell), Schritte je Sub-Agent (30), gleichzeitig (3).
+- **Tests:** `SubagentsTest` (Parsing, Ergebnisse, Formatierung, Fortschritt, Prompts, Modus-Sperre, Profile),
+  `SubagentFlowTest` (Fake-LiteLLM: Orchestrator → parallele Sub-Agenten → erzwungener Abschluss → Bericht; Ablehnung im
+  Ask-Modus).
+- **Später möglich:** Verläufe der Sub-Agenten aufklappbar speichern, „Befunde beheben“ (Wechsel in den Code-Modus
+  mit ausgewählten Befunden), Kostenschätzung vor dem Start.
+
 ## 5. UI-Konzept
 
 ```
@@ -387,7 +420,7 @@ Action im Commit-Dialog, DiffCollector mit Deny-Filter und Kürzung, kleines Mod
 Plugin Verifier (263 + EAP) in CI, Tests (s. u.), Pilotgruppe, Custom Plugin Repository, Doku für Nutzer + Admins (vmoptions/`idea.plugin.hosts` zur Vorkonfiguration des Repos).
 
 ### Phase 8 – Erweiterungen (optional)
-`run_tests` über Run-Configurations, PHP-spezifische Tools, Inline-Code-Completion (`InlineCompletionProvider`; fraglich, da in LiteLLM nur OpenAI-, Gemini- und Anthropic-Modelle ohne FIM-Endpunkt verfügbar sind). Erledigt: Editor-Quick-Actions, scoped Rules, Inline-Bearbeitung im Editor (`Strg+\`, eine Anfrage ohne Tools, Ergebnis direkt im Dokument und im Review), Bildanhänge (`image_url`, nur an Modelle mit `supports_vision` ≠ false), Commit-Prüfung, Commits erklären, PR-Beschreibungen, MCP-Client (nur Streamable HTTP, eigener schlanker Client statt SDK: initialize/tools/list/tools/call, Sitzung, SSE; TLS/Proxy über die IDE).
+`run_tests` über Run-Configurations, PHP-spezifische Tools, Inline-Code-Completion (`InlineCompletionProvider`; fraglich, da in LiteLLM nur OpenAI-, Gemini- und Anthropic-Modelle ohne FIM-Endpunkt verfügbar sind). Erledigt: Analyse-Modus mit Sub-Agenten (4.13), Editor-Quick-Actions, scoped Rules, Inline-Bearbeitung im Editor (`Strg+\`, eine Anfrage ohne Tools, Ergebnis direkt im Dokument und im Review), Bildanhänge (`image_url`, nur an Modelle mit `supports_vision` ≠ false), Commit-Prüfung, Commits erklären, PR-Beschreibungen, MCP-Client (nur Streamable HTTP, eigener schlanker Client statt SDK: initialize/tools/list/tools/call, Sitzung, SSE; TLS/Proxy über die IDE).
 Bewusst **nicht** geplant: KI-Namensvorschläge beim Umbenennen, KI-gestützte Merge-Konfliktlösung, Datenbank-/SQL-Kontext.
 
 **MVP-Schnitt:** Phase 0–4 (Ask + Code mit Review) ersetzt bereits die Kernnutzung des AI Assistant; Plan-Modus und Commit-Messages folgen direkt.

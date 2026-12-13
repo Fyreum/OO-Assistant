@@ -41,7 +41,7 @@ object ToolRegistry {
         GetProblemsTool(), GetOpenEditorsTool(),
         EditFileTool(), ReplaceSymbolTool(), InsertCodeTool(), WriteFileTool(), DeleteFileTool(), MoveFileTool(),
         RenameSymbolTool(), ReformatCodeTool(),
-        AskUserTool(),
+        AskUserTool(), RunSubagentsTool(),
     )
 
     fun tools(project: Project): List<AgentTool> {
@@ -61,7 +61,11 @@ object ToolRegistry {
             put("type", "function")
             putJsonObject("function") {
                 put("name", tool.name)
-                put("description", tool.description + if (tool.access == ToolAccess.WRITE) " [Code mode only]" else "")
+                put("description", tool.description + when (tool.access) {
+                    ToolAccess.WRITE -> " [Code mode only]"
+                    ToolAccess.DELEGATE -> " [Analyze mode only]"
+                    ToolAccess.READ -> ""
+                })
                 put("parameters", tool.inputSchema)
             }
         }
