@@ -3,12 +3,14 @@ package oo.assistant.tools.write
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.application.smartReadAction
+import com.intellij.openapi.command.UndoConfirmationPolicy
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiDocumentManager
+import com.intellij.psi.PsiFile
 import com.intellij.psi.codeStyle.CodeStyleManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -34,6 +36,24 @@ import java.nio.file.Path
 /** Gemeinsame Schreiblogik: Snapshot → Undo-fähige Write-Command-Action → Commit/Save. */
 internal object FileWrites {
 
+    /** Gruppen-ID des letzten Laufs; stark gehalten, da der Undo-Merger sie nur per SoftReference kennt. */
+    @Volatile
+    private var lastUndoGroup: Pair<Int, String>? = null
+
+    /**
+     * Write-Command für Agent-Änderungen. Alle Textänderungen eines Laufs teilen Name und Gruppen-ID und werden
+     * von der Plattform zu **einem** Undo-Schritt zusammengeführt: Strg+Z nimmt den Lauf (dateiübergreifend, ohne
+     * Rückfrage) zurück, Strg+Y stellt ihn wieder her. Eigene Eingaben des Nutzers zwischendurch bleiben eigene Schritte.
+     */
+    fun command(ctx: ToolContext, vararg files: PsiFile): WriteCommandAction.Builder {
+        val group = lastUndoGroup?.takeIf { it.first == ctx.runId }?.second
+            ?: "oo-assistant-run-${ctx.runId}".also { lastUndoGroup = ctx.runId to it }
+        return WriteCommandAction.writeCommandAction(ctx.project, *files)
+            .withName("OO Assistant: Änderungen aus Lauf #${ctx.runId}")
+            .withGroupId(group)
+            .withUndoConfirmationPolicy(UndoConfirmationPolicy.DO_NOT_REQUEST_CONFIRMATION)
+    }
+
     suspend fun readText(file: VirtualFile): String = readAction { ToolSupport.document(file).text }
 
     suspend fun replaceContent(ctx: ToolContext, file: VirtualFile, expectedOld: String, newText: String, commandName: String) {
@@ -45,9 +65,7 @@ internal object FileWrites {
             if (doc.text != expectedOld) throw ToolInputException("Datei wurde zwischenzeitlich geändert – bitte erneut lesen und Edit wiederholen.")
             if (!doc.isWritable) throw ToolInputException("Datei ist schreibgeschützt.")
             val bounds = diffBounds(expectedOld, newText)
-            WriteCommandAction.writeCommandAction(ctx.project)
-                .withName(commandName)
-                .withGroupId("oo-assistant-run-${ctx.runId}")
+            command(ctx)
                 .run<RuntimeException> {
                     doc.replaceString(bounds.first, bounds.second, newText.substring(bounds.first, bounds.third))
                 }
@@ -61,9 +79,7 @@ internal object FileWrites {
         ctx.changes.beforeChange(rel, null, ctx.runId, ctx.conversationId)
         return withContext(Dispatchers.EDT) {
             var created: VirtualFile? = null
-            WriteCommandAction.writeCommandAction(ctx.project)
-                .withName("OO Assistant: Datei erstellen")
-                .withGroupId("oo-assistant-run-${ctx.runId}")
+            command(ctx)
                 .run<java.io.IOException> {
                     val parent = VfsUtil.createDirectoryIfMissing(path.parent.toString().replace('\\', '/'))
                         ?: throw ToolInputException("Ordner kann nicht angelegt werden: ${path.parent}")
@@ -324,8 +340,7 @@ class DeleteFileTool : AgentTool {
         }
         ctx.changes.beforeChange(rel, content, ctx.runId, ctx.conversationId)
         withContext(Dispatchers.EDT) {
-            WriteCommandAction.writeCommandAction(ctx.project).withName("OO Assistant: $rel löschen")
-                .withGroupId("oo-assistant-run-${ctx.runId}")
+            FileWrites.command(ctx)
                 .run<java.io.IOException> { file.delete(this) }
         }
         return ToolResult("OK: $rel gelöscht.", summary = "gelöscht")
@@ -360,8 +375,7 @@ class MoveFileTool : AgentTool {
         ctx.changes.beforeChange(toRel, null, ctx.runId, ctx.conversationId)
         withContext(Dispatchers.EDT) {
             FileDocumentManager.getInstance().getDocument(file)?.let { FileDocumentManager.getInstance().saveDocument(it) }
-            WriteCommandAction.writeCommandAction(ctx.project).withName("OO Assistant: $fromRel verschieben")
-                .withGroupId("oo-assistant-run-${ctx.runId}")
+            FileWrites.command(ctx)
                 .run<java.io.IOException> {
                     val parent = VfsUtil.createDirectoryIfMissing(target.parent.toString().replace('\\', '/'))
                         ?: throw ToolInputException("Zielordner kann nicht angelegt werden.")
@@ -399,8 +413,7 @@ class ReformatCodeTool : AgentTool {
             val psi = PsiDocumentManager.getInstance(ctx.project).getPsiFile(doc) ?: throw ToolInputException("Keine PSI für $rel.")
             val start = startLine?.let { doc.getLineStartOffset((it - 1).coerceIn(0, doc.lineCount - 1)) } ?: 0
             val end = endLine?.let { doc.getLineEndOffset((it - 1).coerceIn(0, doc.lineCount - 1)) } ?: doc.textLength
-            WriteCommandAction.writeCommandAction(ctx.project, psi).withName("OO Assistant: $rel formatieren")
-                .withGroupId("oo-assistant-run-${ctx.runId}")
+            FileWrites.command(ctx, psi)
                 .run<RuntimeException> {
                     PsiDocumentManager.getInstance(ctx.project).commitDocument(doc)
                     CodeStyleManager.getInstance(ctx.project).reformatText(psi, start, end)

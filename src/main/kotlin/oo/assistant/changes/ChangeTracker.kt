@@ -195,11 +195,26 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
         pruneUnchanged(); save(); fireChanged()
     }
 
+    /**
+     * Setzt die Basis („Vor dem Agenten“ inkl. bereits übernommener Abschnitte) direkt – z. B. wenn im Diff-Viewer
+     * ein Abschnitt per ✓ in die linke Seite übernommen wurde. Eine neue Datei gilt ab nicht-leerer Basis als existent,
+     * damit „Verwerfen“ danach den übernommenen Teil wiederherstellt statt die Datei zu löschen.
+     */
+    fun updateBaseline(relPath: String, text: String) {
+        val key = normalize(relPath)
+        synchronized(this) {
+            val snap = pending[key] ?: return
+            if (snap.original.orEmpty() == text && (snap.existed || text.isEmpty())) return
+            pending[key] = snap.copy(original = text, existed = snap.existed || text.isNotEmpty())
+        }
+        refreshAsync()
+    }
+
     /** Hunk verwerfen: aktuelle Datei wird an dieser Stelle auf das Original zurückgesetzt. */
     suspend fun rejectHunk(relPath: String, hunk: LineHunks.Hunk) {
         val key = normalize(relPath)
         val snap = synchronized(this) { pending[key] } ?: return
-        val original = snap.original ?: return
+        val original = snap.original.orEmpty()
         val file = findFile(key) ?: return
         withContext(Dispatchers.EDT) {
             val doc = FileDocumentManager.getInstance().getDocument(file) ?: return@withContext
