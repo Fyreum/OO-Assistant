@@ -38,7 +38,7 @@ object ToolRegistry {
     private val core: List<AgentTool> = listOf(
         ReadFileTool(), ReadSymbolTool(), SearchInFileTool(), FileStructureTool(), ListDirectoryTool(), FindFilesTool(),
         SearchTextTool(), SearchSymbolTool(), GoToDefinitionTool(), FindUsagesTool(), FindImplementationsTool(),
-        GetProblemsTool(), GetOpenEditorsTool(),
+        GetProblemsTool(), GetOpenEditorsTool(), GetPendingChangesTool(),
         EditFileTool(), ReplaceSymbolTool(), InsertCodeTool(), WriteFileTool(), DeleteFileTool(), MoveFileTool(),
         RenameSymbolTool(), ReformatCodeTool(),
         AskUserTool(), RunSubagentsTool(),
@@ -62,8 +62,8 @@ object ToolRegistry {
             putJsonObject("function") {
                 put("name", tool.name)
                 put("description", tool.description + when (tool.access) {
-                    ToolAccess.WRITE -> " [Code mode only]"
-                    ToolAccess.DELEGATE -> " [Analyze mode only]"
+                    ToolAccess.WRITE -> " [Code and Orchestrate mode only]"
+                    ToolAccess.DELEGATE -> " [Analyze and Orchestrate mode only]"
                     ToolAccess.READ -> ""
                 })
                 put("parameters", tool.inputSchema)

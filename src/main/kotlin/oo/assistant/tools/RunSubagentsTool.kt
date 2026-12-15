@@ -13,19 +13,23 @@ import oo.assistant.agent.SubagentTask
 import oo.assistant.settings.AssistantSettingsState
 
 /**
- * Analyse-Modus: verteilt Teilaufgaben an Sub-Agenten mit eigenem Kontext und liefert deren Berichte zurück.
- * Die Ausführung steckt im [oo.assistant.agent.SubagentLauncher] aus dem [ToolContext].
+ * Analyse- und Orchestrator-Modus: verteilt Teilaufgaben an Sub-Agenten mit eigenem Kontext und liefert deren Berichte
+ * zurück. Die Ausführung steckt im [oo.assistant.agent.SubagentLauncher] aus dem [ToolContext].
  */
 class RunSubagentsTool : AgentTool {
     override val name = NAME
     override val access = ToolAccess.DELEGATE
     override val description = """
-        Run 1-${SubagentTask.MAX_TASKS} subagents in parallel. Each gets a fresh context with the read-only tools and works on
-        one focused part of an analysis. kind "investigate": examine an area and report findings with path:line, scenario and
-        evidence plus notes on architecture and coverage. kind "verify": try to refute a finding and return a verdict
-        (bestätigt/widerlegt/unklar). Subagents see nothing of this conversation: make every instruction self-contained
-        (entry points with path:line, what is already known, the concrete questions and checks). Put all tasks of one round
-        into a single call. Returns one report per task.
+        Run 1-${SubagentTask.MAX_TASKS} subagents in parallel, each with a fresh context. kind "investigate": examine an area
+        read-only and report findings with path:line, scenario and evidence plus notes on architecture and coverage.
+        kind "verify": try to refute a finding or check finished work read-only and return a verdict (bestätigt/widerlegt/unklar).
+        kind "implement" (ORCHESTRATE mode only): implement one part of a change; it may write only inside its write_scope
+        (paths or globs relative to the project root, e.g. "src/Checkout/", "tests/Checkout/CartTest.php"), reading is
+        unrestricted. Implement tasks with overlapping scopes run one after another in the given order. Subagents see nothing
+        of this conversation: make every instruction self-contained (goal, entry points with path:line, what is already known,
+        contracts to follow, the concrete checks). Optional per task: model (model id or a recognizable name like
+        "sonnet 5.5") and reasoning_effort - set them when the user asks for specific models. Put all tasks of one round into
+        a single call. Returns one report per task; implement reports list the changed files.
     """.trimIndent().replace('\n', ' ')
 
     override val inputSchema: JsonObject = buildJsonObject {
@@ -43,8 +47,9 @@ class RunSubagentsTool : AgentTool {
                         }
                         putJsonObject("kind") {
                             put("type", "string")
-                            putJsonArray("enum") { add(JsonPrimitive("investigate")); add(JsonPrimitive("verify")) }
-                            put("description", "investigate = examine an area; verify = try to refute a finding.")
+                            putJsonArray("enum") { SubagentTask.Kind.entries.forEach { add(JsonPrimitive(it.id)) } }
+                            put("description", "investigate = examine an area; verify = try to refute a finding or check work; " +
+                                "implement = change code inside write_scope (ORCHESTRATE mode only).")
                         }
                         putJsonObject("instructions") {
                             put("type", "string")
@@ -53,6 +58,21 @@ class RunSubagentsTool : AgentTool {
                         putJsonObject("focus") {
                             put("type", "string")
                             put("description", "Optional entry points to start with, e.g. \"src/Checkout/PaymentController.php:120, src/Order/\".")
+                        }
+                        putJsonObject("write_scope") {
+                            put("type", "array")
+                            putJsonObject("items") { put("type", "string") }
+                            put("description", "Required for implement: files or folders (trailing /) or globs the task may change, " +
+                                "relative to the project root. Include its tests. Writes outside are rejected.")
+                        }
+                        putJsonObject("model") {
+                            put("type", "string")
+                            put("description", "Optional model for this subagent (id or recognizable name). Omit to use the default.")
+                        }
+                        putJsonObject("reasoning_effort") {
+                            put("type", "string")
+                            putJsonArray("enum") { SubagentTask.REASONING_IDS.forEach { add(JsonPrimitive(it)) } }
+                            put("description", "Optional reasoning effort for this subagent. Omit to inherit the chat setting.")
                         }
                     }
                     putJsonArray("required") { add(JsonPrimitive("title")); add(JsonPrimitive("kind")); add(JsonPrimitive("instructions")) }
@@ -73,7 +93,10 @@ class RunSubagentsTool : AgentTool {
         val started = System.currentTimeMillis()
         val results = launcher.run(tasks)
         val duration = System.currentTimeMillis() - started
-        return ToolResult(SubagentReports.format(results), isError = results.all { it.failed }, summary = SubagentReports.summary(results, duration))
+        return ToolResult(
+            SubagentReports.format(results), isError = results.all { it.failed }, summary = SubagentReports.summary(results, duration),
+            subagents = results.map { it.transcript() },
+        )
     }
 
     override fun describeCall(args: JsonObject): String =

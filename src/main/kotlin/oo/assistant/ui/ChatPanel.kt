@@ -49,13 +49,10 @@ import oo.assistant.tools.AskUserTool
 import oo.assistant.tools.RunSubagentsTool
 import oo.assistant.llm.ModelCatalog
 import oo.assistant.llm.ReasoningSupport
-import oo.assistant.llm.StreamAccumulator
-import oo.assistant.llm.ToolCall
 import oo.assistant.sandbox.ProjectSandbox
 import oo.assistant.settings.AssistantSettings
 import oo.assistant.settings.AssistantSettingsListener
 import oo.assistant.settings.CredentialsStore
-import oo.assistant.tools.ToolRegistry
 import oo.assistant.tools.ToolResult
 import java.awt.BorderLayout
 import java.text.SimpleDateFormat
@@ -155,11 +152,14 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private var streamingView: AssistantMessageView? = null
     private var pendingStreamText: String? = null
     private val toolOwners = HashMap<String, ToolGroupView>()
+    /** `run_subagents`-Aufrufe (Call-ID → Ansicht mit den Verläufen der Sub-Agenten). */
+    private val subagentViews = HashMap<String, SubagentsView>()
     private val questionLogs = HashMap<String, QuestionLogView>()
     private val streamTimer = Timer(70) { flushStream() }.apply { isRepeats = false }
 
     /** Tool-Liste für die Beschreibung der Aufrufe (einmal pro Panel statt pro Zeile). */
-    private val tools by lazy { ToolRegistry.tools(project) }
+    private val presenter = ToolPresenter(project)
+    private val tools get() = presenter.tools
 
     /** Slash-Befehle (eingebaut + Prompt-Dateien); im Hintergrund aktualisiert. */
     private var commands: List<PromptCommand> = PromptLibrary.BUILTIN
@@ -626,6 +626,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private fun renderConversation() {
         messages.removeAll()
         toolOwners.clear()
+        subagentViews.clear()
         questionLogs.clear()
         userViews.clear()
         assistantViews.clear()
@@ -699,20 +700,19 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 for (call in msg.toolCalls) {
                     toolCallStarts[call.id] = msg.createdAt
                     // Rückfragen stehen einzeln im Verlauf (mit Antworten), alles andere wird gruppiert
-                    val questions = if (call.name == AskUserTool.NAME) args(call)?.let { runCatching { UserQuestions.parse(it) }.getOrNull() } else null
+                    val questions = if (call.name == AskUserTool.NAME) presenter.args(call)?.let { runCatching { UserQuestions.parse(it) }.getOrNull() } else null
                     if (questions != null) {
                         questionLogs[call.id] = QuestionLogView(questions).also { messages.add(it) }
                         continue
                     }
-                    // Aufeinanderfolgende Tool-Aufrufe (auch über mehrere Antworten ohne Text) landen in einer Gruppe;
-                    // Sub-Agenten bekommen eine eigene, aufgeklappte Karte mit Live-Fortschritt
-                    val group = if (call.name == RunSubagentsTool.NAME) {
-                        ToolGroupView(dedicated = true).also { messages.add(it) }
-                    } else {
-                        (messages.components.lastOrNull { it.isVisible } as? ToolGroupView)?.takeUnless { it.dedicated }
-                            ?: ToolGroupView().also { messages.add(it) }
+                    // Sub-Agenten: eigene Ansicht, darunter eingerückt der Verlauf jedes Sub-Agenten
+                    if (call.name == RunSubagentsTool.NAME) {
+                        subagentViews[call.id] = SubagentsView(project, presenter, call).also { messages.add(it) }
+                        continue
                     }
-                    group.add(call, describe(call), toolIcon(call))
+                    // Aufeinanderfolgende Tool-Aufrufe (auch über mehrere Antworten ohne Text) landen in einer Gruppe
+                    val group = (messages.components.lastOrNull { it.isVisible } as? ToolGroupView) ?: ToolGroupView().also { messages.add(it) }
+                    group.add(call, presenter.describe(call), presenter.icon(call))
                     toolOwners[call.id] = group
                 }
             }
@@ -727,6 +727,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                     }
                     val result = ToolResult(msg.content.orEmpty(), msg.isError, summary)
                     toolOwners[id]?.setResult(id, result, onlyIfMissing = live)
+                    subagentViews[id]?.setResult(result, msg.subagents, onlyIfMissing = live)
                     questionLogs[id]?.setResult(result, onlyIfMissing = live)
                 }
             }
@@ -770,39 +771,12 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         }
     }
 
-    private fun args(call: ToolCall): kotlinx.serialization.json.JsonObject? = try {
-        StreamAccumulator.json.parseToJsonElement(call.arguments) as? kotlinx.serialization.json.JsonObject
-    } catch (_: Exception) {
-        null
-    }
-
-    private fun describe(call: ToolCall): String = try {
-        args(call)?.let { a -> tools.firstOrNull { it.name == call.name }?.describeCall(a) } ?: ""
-    } catch (_: Exception) {
-        ""
-    }
-
-    /** Datei-Icon wie im Projektbaum, wenn sich der Aufruf auf eine Datei bezieht, sonst ein Icon je Tool-Art. */
-    private fun toolIcon(call: ToolCall): javax.swing.Icon {
-        val path = args(call)?.let { a -> listOf("path", "from", "source").firstNotNullOfOrNull { (a[it] as? kotlinx.serialization.json.JsonPrimitive)?.content } }
-        if (!path.isNullOrBlank()) return FileIcons.forPath(project, path, isDirectory = call.name == "list_directory")
-        val name = call.name
-        return when {
-            name == RunSubagentsTool.NAME -> AllIcons.Actions.Find
-            name.startsWith("search") || name.startsWith("find") -> AllIcons.Actions.Search
-            name.startsWith("go_to") -> AllIcons.Actions.Forward
-            name.startsWith("vcs") -> AllIcons.Vcs.Branch
-            name.startsWith("php") -> AllIcons.Nodes.Class
-            name.startsWith("get_") || name.startsWith("list") || name.startsWith("read") -> AllIcons.Actions.Preview
-            else -> AllIcons.Actions.Edit
-        }
-    }
-
     private fun toolGroups(): List<ToolGroupView> = messages.components.filterIsInstance<ToolGroupView>()
 
     /** Lauf beendet: offene Tool-Aufrufe und Rückfragen nicht mehr als laufend anzeigen. */
     private fun stopRunningViews() {
         toolGroups().forEach { it.stopRunning() }
+        subagentViews.values.forEach { it.stopRunning() }
         questionLogs.values.forEach { it.stopRunning() }
     }
 
@@ -843,12 +817,17 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             is AgentEvent.ToolStarted -> {}
             is AgentEvent.ToolFinished -> {
                 toolOwners[event.call.id]?.setResult(event.call.id, event.result)
+                subagentViews[event.call.id]?.setResult(event.result, event.result.subagents)
                 questionLogs[event.call.id]?.setResult(event.result)
                 scrollToBottom()
             }
             is AgentEvent.SubagentProgress -> {
-                toolOwners[event.callId]?.setProgress(event.callId, event.summary, event.details)
+                subagentViews[event.callId]?.setProgress(event.summary, event.agents)
                 if (running) composer.statusLabel.text = "Sub-Agenten: " + event.summary
+                scrollToBottom()
+            }
+            is AgentEvent.Subagent -> {
+                subagentViews[event.callId]?.onSubagentEvent(event.index, event.event)
                 scrollToBottom()
             }
             is AgentEvent.QuestionAsked -> showQuestion(event.question)

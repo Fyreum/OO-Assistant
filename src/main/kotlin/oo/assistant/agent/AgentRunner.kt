@@ -68,6 +68,18 @@ data class RunOptions(
     val trackChanges: Boolean = true,
     /** Nur für Tests: eigener Client statt der gespeicherten Zugangsdaten. */
     val clientFactory: (() -> LiteLlmClient)? = null,
+    /** Schreibbereich (umsetzender Sub-Agent): Schreibzugriffe außerhalb werden abgelehnt. */
+    val writeScope: oo.assistant.sandbox.WriteScope? = null,
+    /**
+     * Laufnummer und Chat, unter denen Änderungen verbucht werden (Review, Local History, Undo-Gruppe) – Sub-Agenten
+     * nutzen die des Orchestrators, damit ein Lauf ein Undo-Schritt bleibt. `null` = dieser Lauf.
+     */
+    val changeRunId: Int? = null,
+    val changeConversationId: String? = null,
+    /** Urheber der Änderungen für Review und Bestätigungsdialoge (Titel des Sub-Agenten). */
+    val changeLabel: String? = null,
+    /** Vor jeder angemeldeten Änderung: relativer Pfad und Inhalt davor (Sub-Agenten zählen so ihre Dateien). */
+    val onWrite: ((String, String?) -> Unit)? = null,
 )
 
 /**
@@ -88,6 +100,8 @@ class AgentRunner(
     private var previousBreakpoint: Int? = null
     /** Client des laufenden Laufs – Sub-Agenten verwenden ihn mit. */
     private var client: LiteLlmClient? = null
+    /** Verläufe abgebrochener `run_subagents`-Aufrufe (Call-ID) – werden mit der Abbruch-Antwort gespeichert. */
+    private val abortedSubagents = java.util.concurrent.ConcurrentHashMap<String, List<oo.assistant.chat.SubagentTranscript>>()
 
     suspend fun run() {
         val runId = ++conversation.runCounter
@@ -233,7 +247,7 @@ class AgentRunner(
                     val rules = if (fileRules.isEmpty() || toolResult.isError) "" else rulesFor(call, fileRules, injected, sandbox)
                     host.append(ChatMessage(
                         Role.TOOL, content = toolResult.text + rules, toolCallId = call.id, toolName = call.name,
-                        isError = toolResult.isError, runId = runId,
+                        isError = toolResult.isError, runId = runId, subagents = toolResult.subagents,
                     ))
                 }
                 pendingCalls = emptyList()
@@ -262,7 +276,12 @@ class AgentRunner(
         if (calls.isEmpty()) return
         val answered = conversation.messages.filter { it.role == Role.TOOL }.mapNotNull { it.toolCallId }.toSet()
         for (call in calls) {
-            if (call.id !in answered) host.append(ChatMessage(Role.TOOL, content = text, toolCallId = call.id, toolName = call.name, isError = true, runId = runId))
+            if (call.id !in answered) {
+                host.append(ChatMessage(
+                    Role.TOOL, content = text, toolCallId = call.id, toolName = call.name, isError = true, runId = runId,
+                    subagents = abortedSubagents.remove(call.id).orEmpty(),
+                ))
+            }
         }
     }
 
@@ -326,17 +345,29 @@ class AgentRunner(
         if (tool.access !in mode.allowed || (tool.access == ToolAccess.DELEGATE && !options.allowSubagents)) {
             return finish(call, number, ToolResult.error(accessDenied(tool)), tool)
         }
+        if (options.writeScope != null && tool.access == ToolAccess.WRITE && !tool.scopedWrites) {
+            return finish(call, number, ToolResult.error(
+                "Tool '${tool.name}' ist für dich gesperrt: seine Schreibzugriffe lassen sich nicht auf deinen Schreibbereich begrenzen. " +
+                    "Führe die nötige Änderung in deinem Bericht unter „Offene Punkte“ auf.",
+            ), tool)
+        }
         val runClient = client
+        val label = options.changeLabel
         val ctx = ToolContext(
-            project = project, sandbox = sandbox, changes = changes, runId = runId, conversationId = conversation.id,
-            settings = settings, readCache = readCache, callNumber = number, confirm = ::confirm,
+            project = project, sandbox = sandbox, changes = changes, runId = options.changeRunId ?: runId,
+            conversationId = options.changeConversationId ?: conversation.id,
+            settings = settings, readCache = readCache, callNumber = number,
+            confirm = if (label == null) ::confirm else ({ confirm("Sub-Agent „$label“: $it") }),
             askUser = { host.askUser(it) },
             callId = call.id,
             subagents = if (tool.access == ToolAccess.DELEGATE && runClient != null) {
-                SubagentLauncher(project, conversation, model, host, call.id, runClient)
+                SubagentLauncher(project, conversation, model, mode, runId, host, call.id, runClient) { abortedSubagents[call.id] = it }
             } else {
                 null
             },
+            writeScope = options.writeScope,
+            changeLabel = label,
+            onWrite = options.onWrite,
         )
         val result = try {
             tool.execute(ctx, args)
@@ -357,13 +388,13 @@ class AgentRunner(
 
     private fun accessDenied(tool: AgentTool): String = when (tool.access) {
         ToolAccess.DELEGATE -> if (options.allowSubagents) {
-            "Tool '${tool.name}' gibt es nur im Analyse-Modus (aktuell: ${mode.label}). Arbeite selbst mit den lesenden Tools " +
-                "oder schlage dem Nutzer den Analyse-Modus vor."
+            "Tool '${tool.name}' gibt es nur im Analyse- und Orchestrator-Modus (aktuell: ${mode.label}). Arbeite selbst mit den " +
+                "verfügbaren Tools oder schlage dem Nutzer einen dieser Modi vor."
         } else {
             "Tool '${tool.name}' ist für Sub-Agenten nicht verfügbar. Bearbeite deine Aufgabe selbst mit den lesenden Tools."
         }
         else -> "Tool '${tool.name}' ist im Modus ${mode.label} nicht erlaubt (nur lesend). " +
-            "Beschreibe die Änderung stattdessen oder schlage dem Nutzer den Code-Modus vor."
+            "Beschreibe die Änderung stattdessen oder schlage dem Nutzer den Code- oder Orchestrator-Modus vor."
     }
 
     /**

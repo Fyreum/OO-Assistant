@@ -228,6 +228,7 @@ class WelcomeView(
             ChatMode.PLAN to (AllIcons.Actions.ListFiles to "Einen Umsetzungsplan erarbeiten, der sich danach mit einem Klick umsetzen lässt."),
             ChatMode.CODE to (AllIcons.Actions.Edit to "Änderungen direkt umsetzen – jede Datei landet zuerst im Review."),
             ChatMode.ANALYZE to (AllIcons.Actions.Find to "Einen Ablauf gründlich prüfen: Sub-Agenten untersuchen Teilbereiche, am Ende steht ein Bericht."),
+            ChatMode.ORCHESTRATE to (AllIcons.Actions.Execute to "Größere Änderungen aufteilen: Sub-Agenten setzen Teilbereiche um, der Orchestrator prüft und räumt auf – alles landet im Review."),
         )
 
         val SUGGESTIONS: Map<ChatMode, List<String>> = mapOf(
@@ -245,6 +246,11 @@ class WelcomeView(
                 "Schreibe Tests für die aktuelle Datei",
                 "Ergänze fehlende Dokumentationskommentare",
                 "Behebe die Warnungen in der aktuellen Datei",
+            ),
+            ChatMode.ORCHESTRATE to listOf(
+                "Setze das Feature um: ",
+                "Migriere alle Controller auf die neue Rechteprüfung",
+                "Nutze Sonnet für die Umsetzung und prüfe fertige Teile mit Haiku: ",
             ),
             ChatMode.ANALYZE to listOf(
                 "Analysiere den Checkout-Prozess auf Schwachstellen und Lücken",

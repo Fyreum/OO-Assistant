@@ -23,11 +23,15 @@ class AssistantSettingsState : BaseState() {
     var chatModel by string("")
     var smallModel by string("")
     var maxIterations by property(40)
-    /** Analyse-Modus: Modell der Sub-Agenten (leer = Modell des Chats). */
+    /** Untersuchende und prüfende Sub-Agenten: Modell (leer = Modell des Chats); der Agent kann es je Aufgabe überschreiben. */
     var subagentModel by string("")
-    /** Analyse-Modus: Schrittbudget je Sub-Agent (danach wird eine Abschlussantwort erzwungen). */
+    /** Untersuchende und prüfende Sub-Agenten: Schrittbudget (danach wird eine Abschlussantwort erzwungen). */
     var subagentMaxIterations by property(30)
-    /** Analyse-Modus: höchstens so viele Sub-Agenten gleichzeitig (Rate-Limits des Proxys). */
+    /** Umsetzende Sub-Agenten (Orchestrator-Modus): Modell (leer = Modell des Chats). */
+    var implementModel by string("")
+    /** Umsetzende Sub-Agenten: Schrittbudget. */
+    var implementMaxIterations by property(60)
+    /** Höchstens so viele Sub-Agenten gleichzeitig (Rate-Limits des Proxys). */
     var subagentParallelism by property(3)
     var requestTimeoutSeconds by property(300)
     /** Wird pro Anfrage auf das Maximum des Modells begrenzt; kostet nur, was tatsächlich erzeugt wird. */

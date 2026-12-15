@@ -126,12 +126,14 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
             render(out.resolve("chat-dark-narrow.png"), expand = false, width = 300)
         }
         if (switchTheme(dark = true)) {
+            renderSubagents(out.resolve("subagents-dark.png"))
             renderMarkdown(out.resolve("markdown-dark.png"))
             renderWelcome(out.resolve("welcome-dark.png"), configured = true)
             renderWelcome(out.resolve("welcome-setup-dark.png"), configured = false)
             renderWelcome(out.resolve("welcome-narrow-dark.png"), configured = true, width = 300)
         }
         if (switchTheme(dark = false)) {
+            renderSubagents(out.resolve("subagents-light.png"))
             renderMarkdown(out.resolve("markdown-light.png"))
             renderWelcome(out.resolve("welcome-light.png"), configured = true)
             renderComponent(out.resolve("quota-normal-light.png")) { QuotaButton().apply { showForPreview(PREVIEW_QUOTAS.first().second) }.createPopupContent() }
@@ -184,6 +186,51 @@ class ChatPreviewTest : HeavyPlatformTestCase() {
             add(view)
             setSize(width, 2000)
         }
+        repeat(3) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
+        val height = panel.preferredSize.height
+        panel.setSize(width, height)
+        repeat(2) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
+        val image = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
+        val g = image.createGraphics()
+        panel.paint(g)
+        g.dispose()
+        ImageIO.write(image, "png", file.toFile())
+        println("wrote $file")
+    }
+
+    /** `run_subagents` mit gespeicherten Verläufen: zwei Sub-Agenten aufgeklappt, einer eingeklappt. */
+    private fun renderSubagents(file: Path, width: Int = 560) {
+        val call = ToolCall("s1", "run_subagents", """{"tasks":[
+            {"title":"Preisberechnung","kind":"implement","instructions":"Runde erst nach der Summierung.","focus":"src/InvoiceService.php:2","write_scope":["src/InvoiceService.php","tests/"],"model":"sonnet","reasoning_effort":"high"},
+            {"title":"Webhook-Signatur","kind":"verify","instructions":"Versuche den Befund zur fehlenden Signaturprüfung zu widerlegen."},
+            {"title":"Tests","kind":"investigate","instructions":"Welche Tests decken die Rechnung ab?"}]}""")
+        fun transcript(title: String, kind: String, report: String, changed: List<String> = emptyList(), detail: String? = null) =
+            oo.assistant.chat.SubagentTranscript(title, kind, "fertig", 3, 42_000, changedFiles = changed, detail = detail, messages = listOf(
+            ChatMessage(Role.ASSISTANT, content = "Ich sehe mir zuerst die Klasse an.", runId = 1, toolCalls = listOf(
+                ToolCall("a1", "read_file", """{"path":"src/InvoiceService.php"}"""), ToolCall("a2", "search_text", """{"query":"calculateTotal"}"""))),
+            ChatMessage(Role.TOOL, content = "<?php …", toolCallId = "a1", toolName = "read_file", runId = 1),
+            ChatMessage(Role.TOOL, content = "2 Treffer", toolCallId = "a2", toolName = "search_text", runId = 1),
+            ChatMessage(Role.ASSISTANT, content = "", runId = 1, toolCalls = listOf(ToolCall("a3", "find_usages", """{"symbol":"calculateTotal"}"""))),
+            ChatMessage(Role.TOOL, content = "1 Verwendung", toolCallId = "a3", toolName = "find_usages", runId = 1),
+            ChatMessage(Role.ASSISTANT, content = report, runId = 1),
+        ))
+        val view = SubagentsView(project, ToolPresenter(project), call)
+        view.setResult(oo.assistant.tools.ToolResult("[#1] Reports of 3 subagent(s).", summary = "3 Berichte · 1 min 4 s"), listOf(
+            transcript("Preisberechnung", "Umsetzung", "## Ergebnis\nUmgesetzt.\n## Offene Punkte\nKeine.",
+                listOf("src/InvoiceService.php (+4 −2)", "tests/InvoiceServiceTest.php (neu)"), "claude-sonnet-5-5 · Hoch"),
+            transcript("Webhook-Signatur", "Gegenprüfung", "**Urteil:** bestätigt – die Signatur wird nicht geprüft."),
+            transcript("Tests", "Untersuchung", "Keine Tests gefunden."),
+        ))
+        view.stopRunning()
+        val panel = javax.swing.JPanel(StackLayout()).apply {
+            background = ChatTheme.background
+            border = com.intellij.util.ui.JBUI.Borders.empty(ChatTheme.OUTER)
+            add(view)
+            setSize(width, 2000)
+        }
+        repeat(2) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
+        findAll(view, SubagentRunView::class.java).take(2).forEach { it.toggle() }
+        findAll(view, ToolGroupView::class.java).first().toggleExpanded()
         repeat(3) { layoutAll(panel); UIUtil.dispatchAllInvocationEvents() }
         val height = panel.preferredSize.height
         panel.setSize(width, height)

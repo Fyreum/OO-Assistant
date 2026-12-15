@@ -14,6 +14,11 @@ enum class ChatMode(val label: String, val allowed: Set<ToolAccess>) {
     CODE("Code", setOf(ToolAccess.READ, ToolAccess.WRITE)),
     /** Gründliche Analyse: liest nur, verteilt Teilaufgaben an Sub-Agenten ([ToolAccess.DELEGATE]). */
     ANALYZE("Analyse", setOf(ToolAccess.READ, ToolAccess.DELEGATE)),
+    /**
+     * Koordiniert umsetzende Sub-Agenten (je mit eigenem Schreibbereich), prüft ihre Ergebnisse und räumt selbst auf:
+     * liest, schreibt und delegiert.
+     */
+    ORCHESTRATE("Orchestrator", setOf(ToolAccess.READ, ToolAccess.WRITE, ToolAccess.DELEGATE)),
     ;
 
     override fun toString(): String = label
@@ -146,9 +151,31 @@ data class ChatMessage(
     val thinkingBlocks: List<ThinkingBlock> = emptyList(),
     /** Nur NOTICE: Lauf wurde unterbrochen (Schrittlimit, abgeschnittene Antwort) – UI bietet „Weiter“ an. */
     val continueHint: Boolean = false,
+    /** Nur TOOL von `run_subagents`: Verläufe der Sub-Agenten für die Anzeige – werden nie an das Modell gesendet. */
+    val subagents: List<SubagentTranscript> = emptyList(),
 ) {
     val sentToModel: Boolean get() = role != Role.NOTICE
 }
+
+/**
+ * Verlauf eines Sub-Agenten für die Anzeige im Chat (eingerückt unter dem `run_subagents`-Aufruf).
+ * [messages] enthält nur Antworten, Tool-Ergebnisse (gekürzt) und Hinweise, nicht den Auftrag.
+ */
+@Serializable
+data class SubagentTranscript(
+    val title: String,
+    /** Anzeigename der Art („Untersuchung“, „Gegenprüfung“). */
+    val kind: String,
+    /** Endzustand („fertig“, „unvollständig“, „ohne Bericht“). */
+    val state: String,
+    val toolCalls: Int = 0,
+    val durationMs: Long = 0,
+    val messages: List<ChatMessage> = emptyList(),
+    /** Nur Umsetzung: geänderte Dateien, z. B. „src/Cart.php (+3 −1)“. */
+    val changedFiles: List<String> = emptyList(),
+    /** Modell und Reasoning, z. B. „claude-sonnet-5-5 · Hoch“. */
+    val detail: String? = null,
+)
 
 @Serializable
 data class Compaction(

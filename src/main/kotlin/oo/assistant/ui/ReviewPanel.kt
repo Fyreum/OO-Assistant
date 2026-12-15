@@ -100,6 +100,9 @@ class ReviewPanel(
                 }
                 append(value.path)
                 append("   +${value.added} −${value.removed}  (${value.kind.label})", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                if (value.snapshot.authors.isNotEmpty()) {
+                    append("  · Sub-Agent: " + value.snapshot.authors.joinToString(", "), SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES)
+                }
             }
         }
         emptyText.text = "Keine offenen Agent-Änderungen"

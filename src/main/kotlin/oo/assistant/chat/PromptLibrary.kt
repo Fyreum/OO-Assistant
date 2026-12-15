@@ -283,6 +283,7 @@ object PromptLibrary {
             "plan" -> ChatMode.PLAN
             "code" -> ChatMode.CODE
             "analyze", "analyse" -> ChatMode.ANALYZE
+            "orchestrate", "orchestrator" -> ChatMode.ORCHESTRATE
             else -> null
         }
         val description = parsed.value("description") ?: body.lineSequence().first().take(80)
@@ -293,7 +294,7 @@ object PromptLibrary {
     fun template(name: String): String = """
         ---
         description: Kurzbeschreibung für die Befehlsliste
-        # mode: ask, plan, code oder analyze (gründliche Analyse mit Sub-Agenten)
+        # mode: ask, plan, code, analyze (gründliche Analyse mit Sub-Agenten) oder orchestrate (Umsetzung mit Sub-Agenten)
         mode: ask
         ---
         Beschreibe hier die Aufgabe für den Assistenten. Aufruf im Chat mit /$name [Zusatztext].

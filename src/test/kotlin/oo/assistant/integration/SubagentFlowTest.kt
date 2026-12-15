@@ -6,7 +6,12 @@ import com.intellij.testFramework.HeavyPlatformTestCase
 import com.intellij.testFramework.PsiTestUtil
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -22,6 +27,7 @@ import oo.assistant.agent.AgentEvent
 import oo.assistant.agent.AgentRunner
 import oo.assistant.agent.RunHost
 import oo.assistant.agent.RunOptions
+import oo.assistant.changes.ChangeTracker
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.ChatMode
 import oo.assistant.chat.Conversation
@@ -58,6 +64,13 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
     private var savedParallelism = 0
     private var savedSteps = 0
     private var savedModel: String? = null
+    private var savedImplementModel: String? = null
+    private var savedImplementSteps = 0
+    /** Orchestrator-Szenario: der Orchestrator verteilt Umsetzungen statt Untersuchungen. */
+    @Volatile
+    private var orchestrate = false
+    /** Je Sub-Agent-Anfrage: Titel, Beginn, Ende (ns). */
+    private val timings = CopyOnWriteArrayList<Triple<String, Long, Long>>()
 
     override fun runInDispatchThread(): Boolean = false
 
@@ -70,6 +83,10 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
         savedParallelism = settings.subagentParallelism
         savedSteps = settings.subagentMaxIterations
         savedModel = settings.subagentModel
+        savedImplementModel = settings.implementModel
+        savedImplementSteps = settings.implementMaxIterations
+        settings.implementModel = ""
+        settings.implementMaxIterations = 10
         settings.subagentParallelism = 2
         settings.subagentMaxIterations = 5
         settings.subagentModel = ""
@@ -85,6 +102,8 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
             settings.subagentParallelism = savedParallelism
             settings.subagentMaxIterations = savedSteps
             settings.subagentModel = savedModel
+            settings.implementModel = savedImplementModel
+            settings.implementMaxIterations = savedImplementSteps
             server.stop(0)
             executor.shutdownNow()
             executor.awaitTermination(5, TimeUnit.SECONDS)
@@ -135,6 +154,108 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
         assertTrue(progress.isNotEmpty())
         assertTrue(progress.all { it.callId == "call_orchestrator" })
         assertTrue(progress.last().summary, progress.last().summary.startsWith("3/3 fertig"))
+        assertEquals(3, progress.last().agents.size)
+        // Verläufe der Sub-Agenten: live weitergeleitet und mit dem Ergebnis gespeichert (ohne den Auftrag)
+        val forwarded = host.events.filterIsInstance<AgentEvent.Subagent>()
+        assertEquals(setOf(0, 1, 2), forwarded.map { it.index }.toSet())
+        assertTrue(forwarded.any { it.event is AgentEvent.MessageAdded })
+        assertEquals(listOf("Preise", "Webhook", "Endlos"), toolResult.subagents.map { it.title })
+        val endless = toolResult.subagents[2]
+        assertEquals("fertig", endless.state)
+        assertEquals(5, endless.toolCalls)
+        assertTrue(endless.messages.none { it.role == Role.USER })
+        assertTrue(endless.messages.any { it.role == Role.TOOL })
+        assertTrue(endless.messages.last().content!!, endless.messages.last().content!!.contains("Abschluss nach Budget"))
+    }
+
+    fun testCancelledSubagentsKeepTheirTranscripts() = runBlocking {
+        val conv = conversation(ChatMode.ANALYZE)
+        val host = RecordingHost(conv)
+        val job = launch(Dispatchers.Default) {
+            AgentRunner(project, conv, ChatMode.ANALYZE, "test-model", ReadCache(), host, RunOptions(clientFactory = ::client)).run()
+        }
+        // Abbrechen, sobald die ersten beiden fertig sind und der Endlos-Sub-Agent einen Tool-Aufruf hinter sich hat
+        withTimeout(30_000) {
+            while (true) {
+                val endlessWorked = host.events.any { e ->
+                    e is AgentEvent.Subagent && e.index == 2 && (e.event as? AgentEvent.MessageAdded)?.message?.role == Role.TOOL
+                }
+                val firstTwoDone = host.events.filterIsInstance<AgentEvent.SubagentProgress>().lastOrNull()
+                    ?.agents?.take(2)?.all { it.state == "fertig" } == true
+                if (endlessWorked && firstTwoDone) break
+                delay(20)
+            }
+        }
+        job.cancelAndJoin()
+
+        val toolResult = conv.messages.single { it.role == Role.TOOL }
+        assertTrue(toolResult.isError)
+        assertEquals("Abgebrochen durch Nutzer.", toolResult.content)
+        assertEquals(listOf("fertig", "fertig", "abgebrochen"), toolResult.subagents.map { it.state })
+        assertTrue(toolResult.subagents[0].messages.last().content!!.contains("Bericht zu Preise"))
+        val endless = toolResult.subagents[2]
+        assertTrue(endless.toolCalls >= 1)
+        assertTrue(endless.messages.any { it.role == Role.TOOL })
+        assertEquals(Role.NOTICE, endless.messages.last().role)
+    }
+
+    fun testOrchestratorImplementsWithinWriteScopes() = runBlocking {
+        orchestrate = true
+        val conv = conversation(ChatMode.ORCHESTRATE)
+        val host = RecordingHost(conv)
+        AgentRunner(project, conv, ChatMode.ORCHESTRATE, "test-model", ReadCache(), host, RunOptions(clientFactory = ::client)).run()
+
+        assertEquals("Fertig umgesetzt", conv.messages.last().content)
+        val toolResult = conv.messages.single { it.role == Role.TOOL }
+        val text = toolResult.content!!
+        assertFalse(text, toolResult.isError)
+        val base = Path.of(project.basePath!!)
+        assertEquals("Inhalt Modul A", Files.readString(base.resolve("src/a/file.txt")))
+        assertTrue(Files.exists(base.resolve("src/b/file.txt")))
+        assertTrue(Files.exists(base.resolve("src/a/extra.txt")))
+        // Außerhalb des Schreibbereichs (auch über ../) wurde nichts geschrieben
+        assertFalse(Files.exists(base.resolve("config")))
+
+        // Die Ablehnungen gingen an den Sub-Agenten, die geänderten Dateien an den Orchestrator
+        val a = toolResult.subagents[0]
+        val rejected = a.messages.filter { it.role == Role.TOOL && it.isError }
+        assertEquals(2, rejected.size)
+        assertTrue(rejected.all { it.content!!.contains("außerhalb deines Schreibbereichs") })
+        assertEquals(listOf("src/a/file.txt (neu)"), a.changedFiles)
+        assertTrue(text, text.contains("Changed files: src/a/file.txt (neu)"))
+        assertTrue(text, text.contains("Changed files: src/a/extra.txt (neu)"))
+
+        // Review: Laufnummer und Chat des Orchestrators (ein Undo-Schritt), Sub-Agent als Urheber
+        val tracker = ChangeTracker.get(project)
+        val snapshot = tracker.snapshot("src/a/file.txt")!!
+        assertEquals(setOf(conv.runCounter), snapshot.runIds)
+        assertEquals(conv.id, snapshot.conversationId)
+        assertEquals(setOf("Modul A"), snapshot.authors)
+        assertEquals(setOf("Nachzug A"), tracker.snapshot("src/a/extra.txt")!!.authors)
+        assertNull(tracker.snapshot("config/outside.txt"))
+
+        // Modell und Reasoning je Aufgabe
+        val requestsA = requests.filter { title(it) == "Modul A" }
+        assertTrue(requestsA.isNotEmpty())
+        assertTrue(requestsA.all { it["model"]?.jsonPrimitive?.contentOrNull == "haiku-test" && it["reasoning_effort"]?.jsonPrimitive?.contentOrNull == "low" })
+        assertTrue(requests.filter { title(it) == "Modul B" }.all { it["model"]?.jsonPrimitive?.contentOrNull == "test-model" && it["reasoning_effort"] == null })
+        assertEquals("haiku-test · Niedrig", a.detail)
+
+        // Überschneidender Bereich: „Nachzug A“ startet erst, wenn „Modul A“ fertig ist
+        val endA = timings.filter { it.first == "Modul A" }.maxOf { it.third }
+        val startFollowUp = timings.filter { it.first == "Nachzug A" }.minOf { it.second }
+        assertTrue(startFollowUp >= endA)
+    }
+
+    fun testImplementIsRejectedOutsideOrchestratorMode() = runBlocking {
+        orchestrate = true
+        val conv = conversation(ChatMode.ANALYZE)
+        AgentRunner(project, conv, ChatMode.ANALYZE, "test-model", ReadCache(), RecordingHost(conv), RunOptions(clientFactory = ::client)).run()
+        val toolResult = conv.messages.single { it.role == Role.TOOL }
+        assertTrue(toolResult.isError)
+        assertTrue(toolResult.content!!, toolResult.content!!.contains("nur im Orchestrator-Modus"))
+        assertTrue(requests.none { isSubagent(it) })
+        assertFalse(Files.exists(Path.of(project.basePath!!).resolve("src/a/file.txt")))
     }
 
     fun testDelegationIsRejectedOutsideAnalyzeMode() = runBlocking {
@@ -142,7 +263,7 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
         AgentRunner(project, conv, ChatMode.ASK, "test-model", ReadCache(), RecordingHost(conv), RunOptions(clientFactory = ::client)).run()
         val toolResult = conv.messages.single { it.role == Role.TOOL }
         assertTrue(toolResult.isError)
-        assertTrue(toolResult.content!!, toolResult.content!!.contains("nur im Analyse-Modus"))
+        assertTrue(toolResult.content!!, toolResult.content!!.contains("nur im Analyse- und Orchestrator-Modus"))
         assertTrue(requests.none { isSubagent(it) })
     }
 
@@ -166,6 +287,19 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
 
     private fun orchestratorAnswer(body: JsonObject): List<String> {
         val messages = body["messages"]!!.jsonArray
+        if (orchestrate) {
+            if (messages.any { it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "tool" }) {
+                return listOf(textChunk("Fertig umgesetzt"), finish("stop"))
+            }
+            val args = buildJsonObject {
+                putJsonArray("tasks") {
+                    add(implementTask("Modul A", "src/a/", model = "haiku-test", reasoning = "low"))
+                    add(implementTask("Modul B", "src/b/"))
+                    add(implementTask("Nachzug A", "src/a/extra.txt"))
+                }
+            }
+            return listOf(toolCallChunk("call_orchestrator", "run_subagents", args.toString()), finish("tool_calls"))
+        }
         if (messages.any { it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "tool" }) {
             return listOf(textChunk("# Analyse: Checkout\n\n## Zusammenfassung\nfertig"), finish("stop"))
         }
@@ -184,8 +318,12 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
         maxParallelSubagents.accumulateAndGet(current) { a, b -> maxOf(a, b) }
         try {
             Thread.sleep(150)
+            val start = System.nanoTime()
             val brief = brief(body)
             val title = Regex("# Task \\d+/\\d+: (.+)").find(brief)!!.groupValues[1]
+            if (brief.contains("Kind: implement")) {
+                return implementAnswer(body, title).also { timings += Triple(title, start, System.nanoTime()) }
+            }
             if (title == "Endlos") {
                 if (body["tool_choice"]?.jsonPrimitive?.contentOrNull == "none") {
                     return listOf(textChunk("## Ergebnis\nAbschluss nach Budget"), finish("stop"))
@@ -198,6 +336,39 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
             inFlightSubagents.decrementAndGet()
         }
     }
+
+    /**
+     * Umsetzender Sub-Agent: schreibt erst in seinen Bereich, versucht dann außerhalb (direkt und über ../) zu schreiben
+     * und meldet sich danach fertig.
+     */
+    private fun implementAnswer(body: JsonObject, title: String): List<String> {
+        val step = body["messages"]!!.jsonArray.count { it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "tool" }
+        val own = when (title) {
+            "Modul A" -> "src/a/file.txt"
+            "Modul B" -> "src/b/file.txt"
+            else -> "src/a/extra.txt"
+        }
+        val write = { path: String -> buildJsonObject { put("path", path); put("content", "Inhalt $title") }.toString() }
+        val id = "call_${title.hashCode()}_$step"
+        return when (step) {
+            0 -> listOf(toolCallChunk(id, "write_file", write(own)), finish("tool_calls"))
+            1 -> listOf(toolCallChunk(id, "write_file", write("config/outside.txt")), finish("tool_calls"))
+            2 -> listOf(toolCallChunk(id, "write_file", write(own.substringBeforeLast('/') + "/../../config/sneaky.txt")), finish("tool_calls"))
+            else -> listOf(textChunk("## Ergebnis\nFertig $title"), finish("stop"))
+        }
+    }
+
+    private fun implementTask(title: String, scope: String, model: String? = null, reasoning: String? = null) = buildJsonObject {
+        put("title", title)
+        put("kind", "implement")
+        put("instructions", "Setze $title um")
+        put("write_scope", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(scope)) })
+        model?.let { put("model", it) }
+        reasoning?.let { put("reasoning_effort", it) }
+    }
+
+    private fun title(body: JsonObject): String? =
+        brief(body).takeIf { it.contains("mode: SUBAGENT") }?.let { Regex("# Task \\d+/\\d+: (.+)").find(it)?.groupValues?.get(1) }
 
     private fun isSubagent(body: JsonObject) = brief(body).contains("mode: SUBAGENT")
 

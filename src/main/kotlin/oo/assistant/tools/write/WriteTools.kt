@@ -29,6 +29,8 @@ import oo.assistant.tools.optBool
 import oo.assistant.tools.optInt
 import oo.assistant.tools.optString
 import oo.assistant.tools.reqString
+import oo.assistant.tools.beforeWrite
+import oo.assistant.tools.resolveForWrite
 import oo.assistant.tools.schema
 import java.nio.file.Files
 import java.nio.file.Path
@@ -46,20 +48,27 @@ internal object FileWrites {
      * Rückfrage) zurück, Strg+Y stellt ihn wieder her. Eigene Eingaben des Nutzers zwischendurch bleiben eigene Schritte.
      */
     fun command(ctx: ToolContext, vararg files: PsiFile): WriteCommandAction.Builder {
-        val group = lastUndoGroup?.takeIf { it.first == ctx.runId }?.second
-            ?: "oo-assistant-run-${ctx.runId}".also { lastUndoGroup = ctx.runId to it }
+        val group = undoGroup(ctx.runId)
         return WriteCommandAction.writeCommandAction(ctx.project, *files)
             .withName("OO Assistant: Änderungen aus Lauf #${ctx.runId}")
             .withGroupId(group)
             .withUndoConfirmationPolicy(UndoConfirmationPolicy.DO_NOT_REQUEST_CONFIRMATION)
     }
 
+    /**
+     * Dieselbe Gruppen-Instanz für alle Änderungen eines Laufs – auch wenn parallel laufende Sub-Agenten (sie schreiben
+     * unter der Laufnummer des Orchestrators) gleichzeitig ihre erste Änderung machen.
+     */
+    @Synchronized
+    private fun undoGroup(runId: Int): String =
+        lastUndoGroup?.takeIf { it.first == runId }?.second ?: "oo-assistant-run-$runId".also { lastUndoGroup = runId to it }
+
     suspend fun readText(file: VirtualFile): String = readAction { ToolSupport.document(file).text }
 
     suspend fun replaceContent(ctx: ToolContext, file: VirtualFile, expectedOld: String, newText: String, commandName: String) {
         val rel = ctx.sandbox.relativePath(file)
-        ctx.sandbox.resolveForWrite(rel)
-        ctx.changes.beforeChange(rel, expectedOld, ctx.runId, ctx.conversationId)
+        ctx.resolveForWrite(rel)
+        ctx.beforeWrite(rel, expectedOld)
         withContext(Dispatchers.EDT) {
             val doc = FileDocumentManager.getInstance().getDocument(file) ?: throw ToolInputException("Datei nicht beschreibbar.")
             if (doc.text != expectedOld) throw ToolInputException("Datei wurde zwischenzeitlich geändert – bitte erneut lesen und Edit wiederholen.")
@@ -76,7 +85,7 @@ internal object FileWrites {
 
     suspend fun createFile(ctx: ToolContext, path: Path, content: String): VirtualFile {
         val rel = ctx.sandbox.policy().relative(path)
-        ctx.changes.beforeChange(rel, null, ctx.runId, ctx.conversationId)
+        ctx.beforeWrite(rel, null)
         return withContext(Dispatchers.EDT) {
             var created: VirtualFile? = null
             command(ctx)
@@ -140,6 +149,7 @@ internal object FileWrites {
 class EditFileTool : AgentTool {
     override val name = "edit_file"
     override val access = ToolAccess.WRITE
+    override val scopedWrites = true
     override val description = """
         Edits an existing file by exact search & replace. Each old_text must match exactly once (incl. indentation),
         unless replace_all is true. Include enough surrounding lines to make it unique. You do NOT need to read the
@@ -164,7 +174,7 @@ class EditFileTool : AgentTool {
 
     override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult {
         val path = args.reqString("path")
-        ctx.sandbox.resolveForWrite(path)
+        ctx.resolveForWrite(path)
         val file = ctx.sandbox.findForRead(path)
         val edits = args.optArray("edits")?.mapNotNull { el ->
             val o = el as? JsonObject ?: return@mapNotNull null
@@ -188,6 +198,7 @@ class EditFileTool : AgentTool {
 class ReplaceSymbolTool : AgentTool {
     override val name = "replace_symbol"
     override val access = ToolAccess.WRITE
+    override val scopedWrites = true
     override val description = """
         Replaces a complete code element (method, function, class, property - incl. its doc comment) with new code.
         Symbol syntax like read_symbol ("ClassName::method"). new_code must contain the full element incl. doc comment
@@ -202,7 +213,7 @@ class ReplaceSymbolTool : AgentTool {
 
     override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult {
         val path = args.reqString("path")
-        ctx.sandbox.resolveForWrite(path)
+        ctx.resolveForWrite(path)
         val file = ctx.sandbox.findForRead(path)
         val symbol = args.reqString("symbol")
         val newCode = args.reqString("new_code").replace("\r\n", "\n")
@@ -232,6 +243,7 @@ class ReplaceSymbolTool : AgentTool {
 class InsertCodeTool : AgentTool {
     override val name = "insert_code"
     override val access = ToolAccess.WRITE
+    override val scopedWrites = true
     override val description = """
         Inserts new code into an existing file at a structural anchor without needing the whole file:
         after_symbol / before_symbol (e.g. add a method after 'Class::method'), end_of_symbol (before the closing
@@ -248,7 +260,7 @@ class InsertCodeTool : AgentTool {
 
     override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult {
         val path = args.reqString("path")
-        ctx.sandbox.resolveForWrite(path)
+        ctx.resolveForWrite(path)
         val file = ctx.sandbox.findForRead(path)
         val code = args.reqString("code").replace("\r\n", "\n").trimEnd('\n') + "\n"
         val anchor = args.reqString("anchor")
@@ -290,6 +302,7 @@ class InsertCodeTool : AgentTool {
 class WriteFileTool : AgentTool {
     override val name = "write_file"
     override val access = ToolAccess.WRITE
+    override val scopedWrites = true
     override val description = """
         Creates a new file (folders are created as needed) or overwrites a SMALL existing file completely.
         Overwriting existing files larger than the large-file threshold is rejected - use edit_file / replace_symbol.
@@ -301,7 +314,7 @@ class WriteFileTool : AgentTool {
     override fun describeCall(args: JsonObject) = args.optString("path").orEmpty()
 
     override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult {
-        val target = ctx.sandbox.resolveForWrite(args.reqString("path"))
+        val target = ctx.resolveForWrite(args.reqString("path"))
         val content = args.reqString("content").replace("\r\n", "\n")
         val rel = ctx.sandbox.policy().relative(target)
         val existing = withContext(Dispatchers.IO) { LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target) }
@@ -323,6 +336,7 @@ class WriteFileTool : AgentTool {
 class DeleteFileTool : AgentTool {
     override val name = "delete_file"
     override val access = ToolAccess.WRITE
+    override val scopedWrites = true
     override val destructive = true
     override val description = "Deletes a text file from the project (can be restored in the review)."
     override val inputSchema = schema { string("path", "File path relative to the project root.") }
@@ -330,7 +344,7 @@ class DeleteFileTool : AgentTool {
 
     override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult {
         val path = args.reqString("path")
-        ctx.sandbox.resolveForWrite(path)
+        ctx.resolveForWrite(path)
         val file = ctx.sandbox.findForRead(path)
         val rel = ctx.sandbox.relativePath(file)
         if (file.isDirectory) throw ToolInputException("Ordner können nicht gelöscht werden – Dateien einzeln löschen.")
@@ -338,7 +352,7 @@ class DeleteFileTool : AgentTool {
         if (ctx.settings.confirmDestructiveTools && !ctx.confirm("Der Agent möchte '$rel' löschen. Erlauben?")) {
             return ToolResult.error("Der Nutzer hat das Löschen von '$rel' abgelehnt.")
         }
-        ctx.changes.beforeChange(rel, content, ctx.runId, ctx.conversationId)
+        ctx.beforeWrite(rel, content)
         withContext(Dispatchers.EDT) {
             FileWrites.command(ctx)
                 .run<java.io.IOException> { file.delete(this) }
@@ -350,6 +364,7 @@ class DeleteFileTool : AgentTool {
 class MoveFileTool : AgentTool {
     override val name = "move_file"
     override val access = ToolAccess.WRITE
+    override val scopedWrites = true
     override val destructive = true
     override val description = "Moves or renames a text file within the project (plain file move, no refactoring of references)."
     override val inputSchema = schema {
@@ -360,9 +375,9 @@ class MoveFileTool : AgentTool {
 
     override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult {
         val fromPath = args.reqString("from")
-        ctx.sandbox.resolveForWrite(fromPath)
+        ctx.resolveForWrite(fromPath)
         val file = ctx.sandbox.findForRead(fromPath)
-        val target = ctx.sandbox.resolveForWrite(args.reqString("to"))
+        val target = ctx.resolveForWrite(args.reqString("to"))
         if (file.isDirectory) throw ToolInputException("Nur Dateien können verschoben werden.")
         if (withContext(Dispatchers.IO) { Files.exists(target) }) throw ToolInputException("Ziel existiert bereits.")
         val fromRel = ctx.sandbox.relativePath(file)
@@ -371,8 +386,8 @@ class MoveFileTool : AgentTool {
             return ToolResult.error("Der Nutzer hat das Verschieben abgelehnt.")
         }
         val content = FileWrites.readText(file)
-        ctx.changes.beforeChange(fromRel, content, ctx.runId, ctx.conversationId)
-        ctx.changes.beforeChange(toRel, null, ctx.runId, ctx.conversationId)
+        ctx.beforeWrite(fromRel, content)
+        ctx.beforeWrite(toRel, null)
         withContext(Dispatchers.EDT) {
             FileDocumentManager.getInstance().getDocument(file)?.let { FileDocumentManager.getInstance().saveDocument(it) }
             FileWrites.command(ctx)
@@ -391,6 +406,7 @@ class MoveFileTool : AgentTool {
 class ReformatCodeTool : AgentTool {
     override val name = "reformat_code"
     override val access = ToolAccess.WRITE
+    override val scopedWrites = true
     override val description = "Reformats a file (or a line range) according to the project's code style settings."
     override val inputSchema = schema {
         string("path", "File path relative to the project root.")
@@ -401,11 +417,11 @@ class ReformatCodeTool : AgentTool {
 
     override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult {
         val path = args.reqString("path")
-        ctx.sandbox.resolveForWrite(path)
+        ctx.resolveForWrite(path)
         val file = ctx.sandbox.findForRead(path)
         val rel = ctx.sandbox.relativePath(file)
         val old = FileWrites.readText(file)
-        ctx.changes.beforeChange(rel, old, ctx.runId, ctx.conversationId)
+        ctx.beforeWrite(rel, old)
         val startLine = args.optInt("start_line")
         val endLine = args.optInt("end_line")
         withContext(Dispatchers.EDT) {

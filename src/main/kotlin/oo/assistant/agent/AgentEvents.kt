@@ -25,9 +25,15 @@ sealed interface AgentEvent {
     data class QuestionClosed(val id: String) : AgentEvent
     /**
      * Fortschritt der Sub-Agenten eines `run_subagents`-Aufrufs ([callId]): [summary] für die Statuszeile,
-     * [details] eine Zeile je Sub-Agent.
+     * [agents] der Stand je Sub-Agent (Reihenfolge der Aufgaben).
      */
-    data class SubagentProgress(val callId: String, val summary: String, val details: String) : AgentEvent
+    data class SubagentProgress(val callId: String, val summary: String, val agents: List<SubagentStatus>) : AgentEvent
+    /**
+     * Ereignis aus dem Lauf des Sub-Agenten [index] eines `run_subagents`-Aufrufs ([callId]) – für die eingerückte
+     * Anzeige seines Verlaufs. [event] ist [MessageAdded] (Nachricht schon für die Anzeige gekürzt), [StreamStarted],
+     * [StreamDelta] oder [ToolFinished].
+     */
+    data class Subagent(val callId: String, val index: Int, val event: AgentEvent) : AgentEvent
     /** Modus des aktuellen Chats wurde geändert (z. B. durch „Auswahl erklären“). */
     data class ModeChanged(val mode: ChatMode) : AgentEvent
 }

@@ -15,6 +15,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import oo.assistant.sandbox.AccessDeniedException
 import oo.assistant.sandbox.ToolInputException
+import oo.assistant.tools.beforeWrite
+import oo.assistant.tools.checkWriteScope
+import oo.assistant.tools.resolveForWrite
 import oo.assistant.tools.AgentTool
 import oo.assistant.tools.ToolAccess
 import oo.assistant.tools.ToolContext
@@ -30,6 +33,7 @@ import oo.assistant.tools.schema
 class RenameSymbolTool : AgentTool {
     override val name = "rename_symbol"
     override val access = ToolAccess.WRITE
+    override val scopedWrites = true
     override val description = """
         Renames a symbol (class, method, function, variable, property) and updates all references project-wide using
         the IDE's rename refactoring. Identify the symbol by file + line + identifier.
@@ -63,18 +67,27 @@ class RenameSymbolTool : AgentTool {
             })
             t to set.toList()
         }
-        // Alle betroffenen Dateien müssen im Projekt liegen und beschreibbar sein.
+        // Alle betroffenen Dateien müssen im Projekt liegen, beschreibbar sein und im Schreibbereich liegen – sonst
+        // wird die ganze Umbenennung abgelehnt (nie nur ein Teil davon).
         val snapshots = mutableListOf<Pair<String, String>>()
         for (vf in files) {
             val rel = ctx.sandbox.relativePath(vf)
             try {
-                ctx.sandbox.resolveForWrite(rel)
+                ctx.resolveForWrite(rel)
+                // Benennt die Refaktorierung die Datei mit um (PHP-Klasse → Datei), muss auch der neue Name erlaubt sein
+                if (ctx.writeScope != null && vf.nameWithoutExtension == symbol) {
+                    val renamed = rel.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" } +
+                        newName + (vf.extension?.let { ".$it" } ?: "")
+                    ctx.checkWriteScope(renamed)
+                }
             } catch (e: AccessDeniedException) {
-                return ToolResult.error("Umbenennen abgebrochen: betroffene Datei '$rel' ist nicht beschreibbar (${e.message}).")
+                return ToolResult.error(
+                    "Umbenennen abgebrochen, nichts wurde geändert: betroffene Datei '$rel' darf nicht geändert werden (${e.message}).",
+                )
             }
             snapshots += rel to FileWrites.readText(vf)
         }
-        snapshots.forEach { (rel, content) -> ctx.changes.beforeChange(rel, content, ctx.runId, ctx.conversationId) }
+        snapshots.forEach { (rel, content) -> ctx.beforeWrite(rel, content) }
         // Relative Pfade vor dem Umbenennen merken: Die Refaktorierung kann Dateien mit umbenennen (PHP-Klasse → Datei).
         val pathsBefore = files.associateWith { ctx.sandbox.relativePath(it) }
 
@@ -108,12 +121,13 @@ class RenameSymbolTool : AgentTool {
             if (!vf.isValid) continue
             val newRel = ctx.sandbox.relativePath(vf)
             if (newRel == oldRel) continue
-            ctx.changes.beforeChange(newRel, null, ctx.runId, ctx.conversationId)
+            // Schon geschehen: in jedem Fall für das Review anmelden (dort sichtbar und verwerfbar)
+            ctx.beforeWrite(newRel, null, enforceScope = false)
             renamedFiles += "$oldRel → $newRel"
             try {
-                ctx.sandbox.resolveForWrite(newRel)
+                ctx.resolveForWrite(newRel)
             } catch (e: AccessDeniedException) {
-                warnings += "WARNUNG: Die umbenannte Datei '$newRel' liegt in einem schreibgeschützten Bereich (${e.message})."
+                warnings += "WARNUNG: Die umbenannte Datei '$newRel' liegt in einem geschützten Bereich (${e.message})."
             }
         }
         val text = buildString {

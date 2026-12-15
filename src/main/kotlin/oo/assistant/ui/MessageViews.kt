@@ -213,9 +213,8 @@ class CompactionView(project: Project, text: String, compaction: Compaction) : J
 /**
  * Aufeinanderfolgende Tool-Aufrufe als eine einklappbare Karte.
  * Eingeklappt (Standard) ist nur eine Zeile mit der Anzahl sichtbar.
- * [dedicated]: Karte für genau einen Aufruf (Sub-Agenten) – aufgeklappt, folgende Aufrufe bekommen eine neue Karte.
  */
-class ToolGroupView(val dedicated: Boolean = false) : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.cardBackground) {
+class ToolGroupView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.cardBackground) {
     private val chevron = JBLabel(AllIcons.General.ChevronRight)
     private val title = JBLabel().apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }
     private val status = JBLabel()
@@ -239,15 +238,9 @@ class ToolGroupView(val dedicated: Boolean = false) : RoundedPanel(StackLayout(0
         add(header)
         add(list)
         updateHeader()
-        if (dedicated) toggleExpanded()
     }
 
     fun owns(id: String) = calls.containsKey(id)
-
-    /** Zwischenstand eines laufenden Aufrufs (Sub-Agenten). */
-    fun setProgress(id: String, summary: String, details: String) {
-        calls[id]?.setProgress(summary, details)
-    }
 
     fun add(call: ToolCall, description: String, icon: Icon): ToolCallView {
         calls[call.id]?.let { return it }
@@ -286,7 +279,7 @@ class ToolGroupView(val dedicated: Boolean = false) : RoundedPanel(StackLayout(0
         val errors = calls.values.count { it.isError }
         val running = !stopped && calls.values.any { !it.hasResult }
         title.text = buildString {
-            if (dedicated) append("Sub-Agenten") else append(count).append(if (count == 1) " Tool-Aufruf" else " Tool-Aufrufe")
+            append(count).append(if (count == 1) " Tool-Aufruf" else " Tool-Aufrufe")
             if (errors > 0) append(" · ").append(errors).append(if (errors == 1) " Fehler" else " Fehler")
         }
         status.icon = if (running) AnimatedIcon.Default.INSTANCE else null
@@ -337,10 +330,6 @@ class ToolCallView(
         private set
     var isError = false
         private set
-    /** Zwischenstand vorhanden (Details klickbar, bevor das Ergebnis da ist). */
-    private var hasProgress = false
-    /** Nutzer hat die Details selbst auf- oder zugeklappt – Fortschritt klappt dann nicht mehr automatisch auf. */
-    private var userToggled = false
 
     init {
         isOpaque = false
@@ -349,9 +338,8 @@ class ToolCallView(
             add(label, BorderLayout.CENTER)
             add(status, BorderLayout.EAST)
         }
-        row.onClick(onHover = { row.fill = if (it && (hasResult || hasProgress)) ChatTheme.surface(2) else null; row.repaint() }) {
-            if (hasResult || hasProgress) {
-                userToggled = true
+        row.onClick(onHover = { row.fill = if (it && hasResult) ChatTheme.surface(2) else null; row.repaint() }) {
+            if (hasResult) {
                 detailsCard.isVisible = !detailsCard.isVisible
                 onToggle()
             }
@@ -373,18 +361,6 @@ class ToolCallView(
         toolTipText = "Klicken für Details"
     }
 
-    /** Live-Fortschritt (Sub-Agenten): Statuszeile + Details; klappt beim ersten Mal auf. */
-    fun setProgress(summary: String, detailsText: String) {
-        if (hasResult) return
-        hasProgress = true
-        status.text = summary.take(60)
-        details.text = detailsText.take(8000).trimEnd()
-        if (!userToggled && !detailsCard.isVisible) {
-            detailsCard.isVisible = true
-        }
-        onToggle()
-    }
-
     fun markCancelled() {
         if (hasResult) return
         status.text = "abgebrochen"
@@ -400,6 +376,8 @@ class AssistantMessageView(
     private val onImplementPlan: (() -> Unit)? = null,
     /** Abschlussbericht des Analyse-Modus als Datei speichern. */
     private val onSaveReport: ((String) -> Unit)? = null,
+    /** Verlauf eines Sub-Agenten: „Kopieren“ nur an der Abschlussantwort, nicht an Zwischentexten vor Tool-Aufrufen. */
+    private val compact: Boolean = false,
 ) : JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))), MessageSource {
 
     private val segmentPanel = JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))).apply { isOpaque = false }
@@ -485,7 +463,7 @@ class AssistantMessageView(
                 onSaveReport.invoke(message.content)
             })
         }
-        if (!message.content.isNullOrBlank()) {
+        if (!message.content.isNullOrBlank() && !(compact && message.toolCalls.isNotEmpty())) {
             footer.add(iconButton(AllIcons.Actions.Copy, "Antwort kopieren") {
                 CopyPasteManager.getInstance().setContents(StringSelection(message.content))
             })

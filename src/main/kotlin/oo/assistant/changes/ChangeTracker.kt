@@ -43,6 +43,8 @@ data class FileSnapshot(
     val original: String?,
     val runIds: Set<Int> = emptySet(),
     val conversationId: String? = null,
+    /** Sub-Agenten, die die Datei geändert haben (leer = nur der Haupt-Agent). */
+    val authors: Set<String> = emptySet(),
 )
 
 @Serializable
@@ -84,7 +86,15 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
      * [historyLabel] ersetzt die Local-History-Marke „vor Lauf #n“ (z. B. für Inline-Bearbeitungen im Editor).
      */
     @Synchronized
-    fun beforeChange(relPath: String, currentContent: String?, runId: Int, conversationId: String?, historyLabel: String? = null) {
+    fun beforeChange(
+        relPath: String,
+        currentContent: String?,
+        runId: Int,
+        conversationId: String?,
+        historyLabel: String? = null,
+        /** Sub-Agent, der die Änderung vornimmt (Anzeige im Review). */
+        author: String? = null,
+    ) {
         val key = normalize(relPath)
         if (historyLabel != null) {
             runCatching { LocalHistory.getInstance().putSystemLabel(project, historyLabel) }
@@ -94,10 +104,11 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
         }
         val existing = pending[key]
         if (existing != null) {
-            if (runId !in existing.runIds) pending[key] = existing.copy(runIds = existing.runIds + runId)
+            val updated = existing.copy(runIds = existing.runIds + runId, authors = existing.authors + listOfNotNull(author))
+            if (updated != existing) pending[key] = updated
             return
         }
-        pending[key] = FileSnapshot(key, currentContent != null, currentContent, setOf(runId), conversationId)
+        pending[key] = FileSnapshot(key, currentContent != null, currentContent, setOf(runId), conversationId, setOfNotNull(author))
     }
 
     /** Nach Abschluss eines Laufs: unveränderte Einträge entfernen, speichern, UI informieren. */
@@ -279,12 +290,14 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
         return LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
     }
 
-    private suspend fun currentContent(relPath: String): String? {
+    /** Aktueller Inhalt einer Projektdatei (ungespeicherte Änderungen eingeschlossen); `null` = existiert nicht. */
+    suspend fun currentContent(relPath: String): String? {
         val file = withContext(Dispatchers.IO) { findFile(relPath) }?.takeIf { it.isValid && !it.isDirectory } ?: return null
         return readAction { FileDocumentManager.getInstance().getDocument(file)?.text }
     }
 
-    private fun countLines(a: String, b: String): Pair<Int, Int> = try {
+    /** Hinzugefügte und entfernte Zeilen zwischen [a] und [b]. */
+    fun countLines(a: String, b: String): Pair<Int, Int> = try {
         val fragments = ComparisonManager.getInstance().compareLines(a, b, ComparisonPolicy.DEFAULT, DumbProgressIndicator.INSTANCE)
         fragments.sumOf { it.endLine2 - it.startLine2 } to fragments.sumOf { it.endLine1 - it.startLine1 }
     } catch (_: Exception) {

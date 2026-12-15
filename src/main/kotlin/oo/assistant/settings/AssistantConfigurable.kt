@@ -35,6 +35,7 @@ class AssistantConfigurable : BoundConfigurable("OO Assistant") {
     private val smallModels = DefaultComboBoxModel<String>()
     /** Eigenes Modell-Objekt: ein geteiltes ComboBoxModel hätte eine gemeinsame Auswahl. */
     private val subagentModels = DefaultComboBoxModel<String>()
+    private val implementModels = DefaultComboBoxModel<String>()
 
     override fun createPanel(): DialogPanel {
         val connection = CredentialsStore.loadFromEdt()
@@ -42,6 +43,7 @@ class AssistantConfigurable : BoundConfigurable("OO Assistant") {
         key = connection.apiKey
         if (smallModels.size == 0) oo.assistant.llm.ModelCatalog.get().models.forEach { smallModels.addElement(it) }
         if (subagentModels.size == 0) oo.assistant.llm.ModelCatalog.get().models.forEach { subagentModels.addElement(it) }
+        if (implementModels.size == 0) oo.assistant.llm.ModelCatalog.get().models.forEach { implementModels.addElement(it) }
         return panel {
             group("LiteLLM-Verbindung") {
                 row("URL:") {
@@ -106,15 +108,24 @@ class AssistantConfigurable : BoundConfigurable("OO Assistant") {
                 row("Max. Zeichen pro Tool-Ergebnis:") { intTextField(2_000..200_000).bindIntText(s::maxToolResultChars) }
                 row { checkBox("Löschen/Verschieben von Dateien bestätigen").bindSelected(s::confirmDestructiveTools) }
             }
-            group("Analyse-Modus (Sub-Agenten)") {
-                row("Modell der Sub-Agenten:") {
+            group("Sub-Agenten (Analyse- und Orchestrator-Modus)") {
+                row("Modell für Untersuchung/Prüfung:") {
                     comboBox(subagentModels).applyToComponent { isEditable = true }
                         .bindItem({ s.subagentModel.orEmpty() }, { s.subagentModel = it.orEmpty() }).columns(COLUMNS_LARGE)
-                        .comment("Leer = Modell des Chats. Orchestrierung und Bericht laufen immer mit dem Chat-Modell.")
+                        .comment("Leer = Modell des Chats. Der Agent kann Modell und Reasoning je Aufgabe überschreiben, " +
+                            "z. B. wenn du im Prompt „Nutze Sonnet für die Umsetzung“ schreibst.")
                 }
-                row("Max. Schritte je Sub-Agent:") {
+                row("Max. Schritte (Untersuchung/Prüfung):") {
                     intTextField(5..200).bindIntText(s::subagentMaxIterations)
                         .comment("Danach liefert der Sub-Agent ohne weitere Tools seinen Bericht.")
+                }
+                row("Modell für Umsetzung:") {
+                    comboBox(implementModels).applyToComponent { isEditable = true }
+                        .bindItem({ s.implementModel.orEmpty() }, { s.implementModel = it.orEmpty() }).columns(COLUMNS_LARGE)
+                        .comment("Orchestrator-Modus. Leer = Modell des Chats.")
+                }
+                row("Max. Schritte (Umsetzung):") {
+                    intTextField(5..200).bindIntText(s::implementMaxIterations)
                 }
                 row("Max. gleichzeitig:") {
                     intTextField(1..6).bindIntText(s::subagentParallelism)
@@ -197,6 +208,10 @@ class AssistantConfigurable : BoundConfigurable("OO Assistant") {
             subagentModels.removeAllElements()
             models.forEach { subagentModels.addElement(it) }
             subagentModels.selectedItem = subSelected
+            val implementSelected = implementModels.selectedItem
+            implementModels.removeAllElements()
+            models.forEach { implementModels.addElement(it) }
+            implementModels.selectedItem = implementSelected
         }.onFailure { e ->
             testResult.text = "✗ " + (e.message ?: e.javaClass.simpleName).take(200)
         }

@@ -20,12 +20,18 @@ import oo.assistant.sandbox.ToolInputException
 import oo.assistant.settings.AssistantSettingsState
 
 /**
- * READ: in allen Modi; WRITE: nur Code-Modus; DELEGATE: startet Sub-Agenten, nur im Analyse-Modus
- * (und nie innerhalb eines Sub-Agenten).
+ * READ: in allen Modi; WRITE: Code- und Orchestrator-Modus (bzw. umsetzende Sub-Agenten); DELEGATE: startet
+ * Sub-Agenten, nur im Analyse- und Orchestrator-Modus (und nie innerhalb eines Sub-Agenten).
  */
 enum class ToolAccess { READ, WRITE, DELEGATE }
 
-data class ToolResult(val text: String, val isError: Boolean = false, val summary: String? = null) {
+data class ToolResult(
+    val text: String,
+    val isError: Boolean = false,
+    val summary: String? = null,
+    /** Nur `run_subagents`: Verläufe der Sub-Agenten für die Anzeige (gehen nicht an das Modell). */
+    val subagents: List<oo.assistant.chat.SubagentTranscript> = emptyList(),
+) {
     companion object {
         fun error(message: String) = ToolResult(message, isError = true, summary = "Fehler")
     }
@@ -43,6 +49,13 @@ interface AgentTool {
 
     /** Destruktive Tools (Löschen, Verschieben) können eine Bestätigung verlangen. */
     val destructive: Boolean get() = false
+
+    /**
+     * Schreibt nur Projektdateien und meldet jede vorher über [ToolContext.beforeWrite] an – damit lässt es sich auf
+     * einen Schreibbereich ([ToolContext.writeScope]) begrenzen. Schreibende Tools ohne diese Zusage (z. B. MCP) sind
+     * für Sub-Agenten mit Schreibbereich gesperrt.
+     */
+    val scopedWrites: Boolean get() = false
 
     suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult
 
@@ -80,7 +93,46 @@ class ToolContext(
     val callId: String = "",
     /** Startet Sub-Agenten; `null` innerhalb eines Sub-Agenten (keine Verschachtelung). */
     val subagents: oo.assistant.agent.SubagentLauncher? = null,
+    /** Schreibbereich (umsetzender Sub-Agent); `null` = unbeschränkt (nur die Sandbox gilt). */
+    val writeScope: oo.assistant.sandbox.WriteScope? = null,
+    /** Urheber der Änderungen für das Review (Titel des Sub-Agenten); `null` = Haupt-Agent. */
+    val changeLabel: String? = null,
+    /** Wird vor jeder angemeldeten Änderung aufgerufen: relativer Pfad, Inhalt davor (`null` = neue Datei). */
+    val onWrite: ((String, String?) -> Unit)? = null,
 )
+
+/**
+ * Pfad zum Schreiben auflösen: Sandbox (Sperrlisten, Projekt-Root, Symlinks) und danach der Schreibbereich – geprüft
+ * wird der aufgelöste relative Pfad, `../` oder Symlinks führen also nicht hinaus.
+ */
+fun ToolContext.resolveForWrite(input: String): java.nio.file.Path {
+    val path = sandbox.resolveForWrite(input)
+    checkWriteScope(sandbox.policy().relative(path))
+    return path
+}
+
+/** Wirft [oo.assistant.sandbox.AccessDeniedException], wenn [relPath] außerhalb des Schreibbereichs liegt. */
+fun ToolContext.checkWriteScope(relPath: String) {
+    val scope = writeScope ?: return
+    if (!scope.allows(relPath)) {
+        throw oo.assistant.sandbox.AccessDeniedException(
+            "'$relPath' liegt außerhalb deines Schreibbereichs (${scope.describe()}). Ändere die Datei nicht und baue keine " +
+                "Umgehung (keine Kopien, Adapter oder Kompatibilitätsschichten). Ist die Änderung nötig, führe sie in deinem " +
+                "Bericht unter „Offene Punkte“ mit der genauen Änderung auf – der Orchestrator übernimmt sie.",
+        )
+    }
+}
+
+/**
+ * Muss vor jeder Änderung an [relPath] aufgerufen werden: prüft den Schreibbereich und meldet die Datei für das Review
+ * an (ohne Anmeldung keine Änderung im Review – damit ist dies die eine Stelle, die jede Änderung passiert).
+ * [enforceScope] = false nur für Folgen einer schon geprüften Änderung (z. B. von einer Umbenennung mit umbenannte Datei).
+ */
+fun ToolContext.beforeWrite(relPath: String, currentContent: String?, enforceScope: Boolean = true) {
+    if (enforceScope) checkWriteScope(relPath)
+    changes.beforeChange(relPath, currentContent, runId, conversationId, author = changeLabel)
+    onWrite?.invoke(relPath, currentContent)
+}
 
 /**
  * Merkt sich gelesene Bereiche je Chat. Liest das Modell einen unveränderten Bereich erneut,

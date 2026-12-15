@@ -630,6 +630,7 @@ class ComposerPanel(
         ChatMode.PLAN -> "Umsetzungsplan erstellen, nur lesend"
         ChatMode.CODE -> "Änderungen umsetzen, mit Review"
         ChatMode.ANALYZE -> "Gründliche Analyse mit Sub-Agenten, nur lesend"
+        ChatMode.ORCHESTRATE -> "Sub-Agenten setzen um, Orchestrator prüft, mit Review"
     }
 
     companion object {
