@@ -125,22 +125,47 @@ class SubagentsTest {
     }
 
     @Test
-    fun `progress shows one line per subagent`() {
+    fun `progress shows one line per subagent with its running time`() {
         val published = mutableListOf<Pair<String, String>>()
-        val progress = SubagentProgressTracker(listOf(investigate, investigate.copy(title = "Webhook", kind = SubagentTask.Kind.VERIFY))) { s, d -> published += s to d }
+        var now = 1_000_000L
+        val progress = SubagentProgressTracker(listOf(investigate, investigate.copy(title = "Webhook", kind = SubagentTask.Kind.VERIFY)), { now }) { s, d -> published += s to d }
         progress.started(0)
+        now += 5_000
         progress.toolStarted(0, "find_usages calculateTotal")
         progress.toolFinished(0)
         val (summary, details) = published.last()
-        assertEquals("0/2 fertig · 1 Tool-Aufrufe", summary)
+        assertEquals("0/2 fertig · 1 Tool-Aufrufe · 5 s", summary)
         assertEquals(
-            "[läuft] 1. Preise (Untersuchung) – 1 Tool-Aufrufe · find_usages calculateTotal\n[wartet] 2. Webhook (Gegenprüfung) – 0 Tool-Aufrufe",
+            "[läuft] 1. Preise (Untersuchung) – 1 Tool-Aufrufe · 5 s · find_usages calculateTotal\n[wartet] 2. Webhook (Gegenprüfung) – 0 Tool-Aufrufe",
             details,
         )
+        // Ohne Ereignis läuft die Zeit beim nächsten publish() weiter
+        now += 60_000
+        progress.publish()
+        assertTrue(published.last().second, published.last().second.startsWith("[läuft] 1. Preise (Untersuchung) – 1 Tool-Aufrufe · 1 min 5 s"))
         progress.finished(0, SubagentResult(investigate, "ok", complete = true, toolCalls = 1))
+        assertEquals(65_000L, progress.elapsed(0))
         progress.finished(1, null)
-        assertEquals("2/2 fertig · 1 Tool-Aufrufe", published.last().first)
-        assertTrue(published.last().second.contains("[fertig] 1. Preise (Untersuchung) – 1 Tool-Aufrufe\n[abgebrochen] 2. Webhook"))
+        // Danach bleibt die Gesamtdauer stehen
+        now += 30_000
+        progress.publish()
+        assertEquals("2/2 fertig · 1 Tool-Aufrufe · 1 min 5 s", published.last().first)
+        assertTrue(published.last().second.contains("[fertig] 1. Preise (Untersuchung) – 1 Tool-Aufrufe · 1 min 5 s\n[abgebrochen] 2. Webhook (Gegenprüfung) – 0 Tool-Aufrufe"))
+    }
+
+    @Test
+    fun `report summary with duration can be restored from the stored text`() {
+        val results = listOf(
+            SubagentResult(investigate, "ok", complete = true, toolCalls = 3, durationMs = 83_000),
+            SubagentResult(investigate.copy(title = "Lang"), "teil", complete = false, toolCalls = 30),
+            SubagentResult(investigate.copy(title = "Kaputt"), null, complete = false, toolCalls = 0),
+        )
+        val text = SubagentReports.format(results)
+        assertTrue(text, text.contains("## Subagent 1/3: Preise (investigate, 3 tool calls, 1 min 23 s)"))
+        assertEquals("1/3 vollständig · 2 min", SubagentReports.summary(results, 120_000))
+        assertEquals("1/3 vollständig · 2 min", SubagentReports.summaryOf(text, 120_000))
+        assertEquals("1 Berichte · 5 s", SubagentReports.summaryOf(SubagentReports.format(results.take(1)), 5_000))
+        assertEquals(null, SubagentReports.summaryOf("run_subagents ist hier nicht verfügbar.", 1_000))
     }
 
     // ------------------------------------------------------------ Prompts

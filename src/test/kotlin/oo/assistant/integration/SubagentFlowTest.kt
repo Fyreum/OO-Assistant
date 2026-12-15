@@ -112,7 +112,7 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
         assertTrue(text, text.contains("## Subagent 2/3: Webhook (verify"))
         assertTrue(text, text.contains("Bericht zu Webhook"))
         // Endlos-Sub-Agent: Schrittlimit → Abschlussantwort ohne Tools erzwungen
-        assertTrue(text, text.contains("## Subagent 3/3: Endlos (investigate, 5 tool calls)"))
+        assertTrue(text, text.contains("## Subagent 3/3: Endlos (investigate, 5 tool calls, "))
         assertTrue(text, text.contains("Abschluss nach Budget"))
 
         // Sub-Agenten laufen parallel (höchstens 2 gleichzeitig) und mit demselben Präfix wie der Orchestrator

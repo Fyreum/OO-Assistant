@@ -31,12 +31,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import oo.assistant.agent.AgentEvent
 import oo.assistant.agent.Prompts
+import oo.assistant.agent.SubagentReports
 import oo.assistant.changes.ChangeTracker
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.ChatMode
 import oo.assistant.chat.ChatService
 import oo.assistant.chat.ContextTokens
 import oo.assistant.chat.ConversationSummary
+import oo.assistant.chat.Durations
+import oo.assistant.chat.ResponseTimes
 import oo.assistant.chat.PromptCommand
 import oo.assistant.chat.PromptLibrary
 import oo.assistant.chat.EditorContext
@@ -142,6 +145,12 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     /** Verbindung, mit der die Modellliste zuletzt geladen wurde (neu laden, wenn sie sich ändert). */
     private var modelsLoadedFor: oo.assistant.settings.LiteLlmConnection? = null
     private val userViews = HashMap<Int, UserMessageView>()
+    /** Antworten mit Text je Nachrichtenindex (für die Dauer in der Fußzeile). */
+    private val assistantViews = HashMap<Int, AssistantMessageView>()
+    /** Antworten (Index der Nutzernachricht), deren Dauer schon angezeigt wird. */
+    private val durationsShown = HashSet<Int>()
+    /** Zeitpunkt der Nachricht, die einen Tool-Aufruf angefordert hat (Dauer der Sub-Agenten aus dem Verlauf). */
+    private val toolCallStarts = HashMap<String, Long>()
 
     private var streamingView: AssistantMessageView? = null
     private var pendingStreamText: String? = null
@@ -619,6 +628,9 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         toolOwners.clear()
         questionLogs.clear()
         userViews.clear()
+        assistantViews.clear()
+        durationsShown.clear()
+        toolCallStarts.clear()
         streamingView = null
         welcome = null
         val conv = service.current
@@ -628,7 +640,14 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         if (model.isNotBlank()) composer.model = model
         updateReasoningLevels()
         if (conv.messages.isEmpty()) messages.add(welcomeView())
-        synchronized(conv) { conv.messages.toList() }.forEachIndexed { i, msg -> render(msg, live = false, index = i) }
+        val history = synchronized(conv) { conv.messages.toList() }
+        // Dauer jeder abgeschlossenen Antwort direkt hinter ihrer letzten Nachricht (eine laufende ist noch offen)
+        val open = if (service.isRunning) history.indexOfLast { it.role == Role.USER && it.runId == null } else -1
+        val turns = ResponseTimes.turns(history).filter { it.userIndex != open }.associateBy { it.endIndex }
+        history.forEachIndexed { i, msg ->
+            render(msg, live = false, index = i)
+            turns[i]?.let { showDuration(it) }
+        }
         if (!service.isRunning) stopRunningViews()
         updateContinueButtons()
         messages.revalidate()
@@ -676,8 +695,9 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 streamingView = null
                 pendingStreamText = null
                 view.finish(msg)
-                if (msg.content.isNullOrBlank()) messages.remove(view)
+                if (msg.content.isNullOrBlank()) messages.remove(view) else assistantViews[index] = view
                 for (call in msg.toolCalls) {
+                    toolCallStarts[call.id] = msg.createdAt
                     // Rückfragen stehen einzeln im Verlauf (mit Antworten), alles andere wird gruppiert
                     val questions = if (call.name == AskUserTool.NAME) args(call)?.let { runCatching { UserQuestions.parse(it) }.getOrNull() } else null
                     if (questions != null) {
@@ -699,7 +719,13 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             Role.TOOL -> {
                 val id = msg.toolCallId
                 if (id != null) {
-                    val result = ToolResult(msg.content.orEmpty(), msg.isError, null)
+                    // Sub-Agenten aus dem Verlauf: Kurzfassung samt Dauer aus Text und Zeitstempeln wiederherstellen
+                    val summary = if (msg.toolName == RunSubagentsTool.NAME && !msg.isError) {
+                        toolCallStarts[id]?.let { SubagentReports.summaryOf(msg.content.orEmpty(), msg.createdAt - it) }
+                    } else {
+                        null
+                    }
+                    val result = ToolResult(msg.content.orEmpty(), msg.isError, summary)
                     toolOwners[id]?.setResult(id, result, onlyIfMissing = live)
                     questionLogs[id]?.setResult(result, onlyIfMissing = live)
                 }
@@ -713,6 +739,26 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             }
         }
         messages.revalidate()
+    }
+
+    /** Graue Gesamtdauer am Ende einer Antwort: in der Fußzeile der Textantwort, sonst als eigene Zeile. */
+    private fun showDuration(turn: ResponseTimes.Turn) {
+        if (!durationsShown.add(turn.userIndex)) return
+        val text = "Dauer " + Durations.format(turn.durationMs)
+        val tooltip = "Gesamtdauer der Antwort – gesendet ${SimpleDateFormat("dd.MM.yyyy HH:mm:ss").format(Date(turn.startedAt))}, " +
+            "fertig ${SimpleDateFormat("HH:mm:ss").format(Date(turn.endedAt))}"
+        val view = assistantViews[turn.endIndex]
+        if (view != null && view.isVisible) view.setDuration(text, tooltip) else messages.add(DurationView(text, tooltip))
+        messages.revalidate()
+    }
+
+    /** Nach einem Lauf: Dauer der letzten Antwort anzeigen (sofern der Lauf eine Antwort war, keine Komprimierung o. Ä.). */
+    private fun showLastDuration() {
+        val conv = service.current
+        val turn = ResponseTimes.turns(synchronized(conv) { conv.messages.toList() }).lastOrNull() ?: return
+        if (turn.userIndex in durationsShown) return
+        showDuration(turn)
+        scrollToBottom()
     }
 
     /** „Weiter“ nur am letzten Eintrag des Chats und nur, solange kein Lauf aktiv ist. */
@@ -815,6 +861,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                     streamingView?.let { if (pendingStreamText.isNullOrBlank()) messages.remove(it) }
                     streamingView = null
                     stopRunningViews()
+                    showLastDuration()
                     composer.hideQuestion()
                     composer.statusLabel.text = composer.statusLabel.text.takeIf { it.startsWith("Kontext") }
                     updateReviewBanner()

@@ -70,8 +70,10 @@ class RunSubagentsTool : AgentTool {
         val launcher = ctx.subagents
             ?: return ToolResult.error("run_subagents ist hier nicht verfügbar. Bearbeite die Aufgabe selbst mit den lesenden Tools.")
         val tasks = SubagentTask.parseAll(args)
+        val started = System.currentTimeMillis()
         val results = launcher.run(tasks)
-        return ToolResult(SubagentReports.format(results), isError = results.all { it.failed }, summary = SubagentReports.summary(results))
+        val duration = System.currentTimeMillis() - started
+        return ToolResult(SubagentReports.format(results), isError = results.all { it.failed }, summary = SubagentReports.summary(results, duration))
     }
 
     override fun describeCall(args: JsonObject): String =

@@ -403,9 +403,11 @@ class AssistantMessageView(
 ) : JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))), MessageSource {
 
     private val segmentPanel = JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))).apply { isOpaque = false }
-    private val footer = JPanel(HorizontalLayout(JBUI.scale(6))).apply { isOpaque = false; isVisible = false }
+    private val footer = JPanel(HorizontalLayout(JBUI.scale(6), javax.swing.SwingConstants.CENTER)).apply { isOpaque = false; isVisible = false }
     private val segmentViews = mutableListOf<Pair<MarkdownSegments.Segment, JComponent>>()
     private var markdown: String = ""
+    /** Dauer der Gesamtantwort (grau, rechts neben den Aktionen); gesetzt von [setDuration]. */
+    private var durationLabel: JComponent? = null
 
     override val sourceText: String get() = markdown
 
@@ -488,8 +490,36 @@ class AssistantMessageView(
                 CopyPasteManager.getInstance().setContents(StringSelection(message.content))
             })
         }
+        durationLabel?.let { footer.add(it) }
         footer.isVisible = footer.componentCount > 0
         isVisible = markdown.isNotBlank()
         revalidate()
     }
+
+    /** Zeigt die Dauer der Gesamtantwort in der Fußzeile (diese Nachricht ist das Ende der Antwort). */
+    fun setDuration(text: String, tooltip: String) {
+        durationLabel?.let { footer.remove(it) }
+        val label = mutedDurationLabel(text, tooltip)
+        durationLabel = label
+        footer.add(label)
+        footer.isVisible = true
+        footer.revalidate()
+        footer.repaint()
+    }
 }
+
+/** Graue Zeitangabe am Ende einer Antwort, die nicht mit einer Textantwort endet (z. B. Abbruch, Fehler). */
+class DurationView(text: String, tooltip: String) : JPanel(BorderLayout()) {
+    init {
+        isOpaque = false
+        border = JBUI.Borders.empty(0, 2)
+        add(mutedDurationLabel(text, tooltip), BorderLayout.WEST)
+    }
+}
+
+private fun mutedDurationLabel(text: String, tooltip: String): JComponent =
+    plainLabel(text).apply {
+        font = ChatTheme.smallFont()
+        foreground = ChatTheme.muted
+        toolTipText = tooltip
+    }

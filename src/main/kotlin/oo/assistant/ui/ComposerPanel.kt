@@ -129,7 +129,7 @@ class ComposerPanel(
         border = JBUI.Borders.empty(ChatTheme.PAD_V, ChatTheme.PAD_H - 2, 0, ChatTheme.PAD_H - 2)
     }
     private val attachButton = FlatButton(icon = AllIcons.General.Add, tooltip = "Kontext hinzufügen (@)", surface = 1) { showAttachMenu() }
-    private val sendButton = FlatButton("Senden", AllIcons.Actions.Execute, "Senden (Enter)", surface = 1) { primaryAction() }
+    private val sendButton = FlatButton("Senden", AllIcons.Actions.Execute, "Senden (Enter) – neue Zeile mit Shift+Enter", surface = 1) { primaryAction() }
     /** Nur während einer Rückfrage sichtbar (der Senden-Button beantwortet dann die Frage). */
     private val stopButton = FlatButton(icon = AllIcons.Actions.Suspend, tooltip = "Lauf abbrechen", surface = 1) { onStop() }.apply { isVisible = false }
     private val card = RoundedPanel(BorderLayout(), ChatTheme.RADIUS + 2, ChatTheme.cardBackground, ChatTheme.cardBorder)
@@ -234,6 +234,8 @@ class ComposerPanel(
         applyFonts()
         updateReasoningSelector()
 
+        // Wie im Editor: Shift+Enter, Umklammern der Markierung, Rückgängig, Zeile duplizieren/löschen
+        ChatInputEditing.install(input)
         input.addFocusListener(object : FocusAdapter() {
             override fun focusGained(e: FocusEvent) { card.line = ChatTheme.focusBorder; card.repaint() }
             override fun focusLost(e: FocusEvent) { card.line = ChatTheme.cardBorder; card.repaint() }
@@ -243,6 +245,10 @@ class ComposerPanel(
                 if (e.keyCode == KeyEvent.VK_ENTER && !e.isShiftDown && !e.isControlDown) {
                     e.consume()
                     if (question != null || !running) primaryAction()
+                } else if (e.keyCode == KeyEvent.VK_ENTER && e.isShiftDown && !e.isControlDown && !e.isAltDown) {
+                    // Normalerweise schon von der Aktion aus ChatInputEditing behandelt – Rückfall ohne Action-System
+                    e.consume()
+                    ChatInputEditing.insertNewline(input)
                 } else if (e.keyCode == KeyEvent.VK_ESCAPE && question == null && onEscape()) {
                     e.consume()
                 }
@@ -432,7 +438,7 @@ class ComposerPanel(
             else -> {
                 sendButton.text = "Senden"
                 sendButton.icon = AllIcons.Actions.Execute
-                sendButton.toolTipText = "Senden (Enter)"
+                sendButton.toolTipText = "Senden (Enter) – neue Zeile mit Shift+Enter"
                 sendButton.isEnabled = true
             }
         }
@@ -453,6 +459,8 @@ class ComposerPanel(
         if (question?.pending?.id == pending.id) return
         if (question == null) draft = input.text
         input.text = ""
+        // Rückgängig soll den Entwurf nicht in die Antwort auf die Rückfrage holen
+        com.intellij.util.ui.SwingUndoUtil.resetUndoRedoActions(input)
         val panel = QuestionPanel(pending, input, onChanged = { updateSendButton() }, onAnswer = { response ->
             input.text = ""
             onAnswer(response)
@@ -480,6 +488,7 @@ class ComposerPanel(
         input.emptyText.text = PLACEHOLDER
         input.text = draft.orEmpty()
         draft = null
+        com.intellij.util.ui.SwingUndoUtil.resetUndoRedoActions(input)
         attachButton.isVisible = true
         updateSendButton()
         refreshChips()

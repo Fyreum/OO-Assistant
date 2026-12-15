@@ -4,6 +4,8 @@ import com.intellij.openapi.project.Project
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonArray
@@ -11,6 +13,7 @@ import kotlinx.serialization.json.JsonObject
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.ChatMode
 import oo.assistant.chat.Conversation
+import oo.assistant.chat.Durations
 import oo.assistant.chat.QuestionResponse
 import oo.assistant.chat.Role
 import oo.assistant.chat.UserQuestion
@@ -79,18 +82,20 @@ data class SubagentResult(
     val toolCalls: Int,
     /** Hinweise aus dem Lauf (Fehler, abgeschnittene Antwort). */
     val notes: List<String> = emptyList(),
+    /** Laufzeit des Sub-Agenten (ohne Wartezeit auf einen freien Platz); 0 = unbekannt. */
+    val durationMs: Long = 0,
 ) {
     val failed: Boolean get() = report.isNullOrBlank()
 
     companion object {
-        fun of(task: SubagentTask, conversation: Conversation, toolCalls: Int): SubagentResult {
+        fun of(task: SubagentTask, conversation: Conversation, toolCalls: Int, durationMs: Long = 0): SubagentResult {
             val messages = synchronized(conversation) { conversation.messages.toList() }
             val lastAssistant = messages.lastOrNull { it.role == Role.ASSISTANT }
             val complete = lastAssistant != null && lastAssistant.toolCalls.isEmpty() && !lastAssistant.content.isNullOrBlank()
             // Ohne Abschluss zumindest den letzten Zwischenstand weitergeben
             val report = if (complete) lastAssistant!!.content else messages.lastOrNull { it.role == Role.ASSISTANT && !it.content.isNullOrBlank() }?.content
             val notes = messages.filter { it.role == Role.NOTICE && it.compaction == null }.mapNotNull { it.content?.takeIf(String::isNotBlank) }
-            return SubagentResult(task, report?.trim(), complete, toolCalls, notes)
+            return SubagentResult(task, report?.trim(), complete, toolCalls, notes, durationMs)
         }
     }
 }
@@ -108,10 +113,11 @@ object SubagentReports {
         results.forEachIndexed { i, r ->
             append("\n## Subagent ").append(i + 1).append('/').append(results.size).append(": ").append(r.task.title)
             append(" (").append(r.task.kind.id).append(", ").append(r.toolCalls).append(" tool calls")
-            if (!r.complete && !r.failed) append(", INCOMPLETE")
+            if (r.durationMs > 0) append(", ").append(Durations.format(r.durationMs))
+            if (!r.complete && !r.failed) append(INCOMPLETE_MARK)
             append(")\n")
             if (r.failed) {
-                append("No report.")
+                append(NO_REPORT)
             } else {
                 append(ToolSupport.truncate(r.report.orEmpty(), perReport, "Bericht gekürzt – bei Bedarf gezielter nachfragen."))
             }
@@ -120,10 +126,28 @@ object SubagentReports {
         }
     }
 
-    /** Kurzfassung für die Tool-Karte. */
-    fun summary(results: List<SubagentResult>): String {
-        val ok = results.count { it.complete }
-        return if (ok == results.size) "${results.size} Berichte" else "$ok/${results.size} vollständig"
+    private const val INCOMPLETE_MARK = ", INCOMPLETE"
+    private const val NO_REPORT = "No report."
+    private val HEADER = Regex("""^Reports of (\d+) subagent""")
+
+    /** Kurzfassung für die Tool-Karte; mit [durationMs] (> 0) samt Gesamtdauer des Aufrufs. */
+    fun summary(results: List<SubagentResult>, durationMs: Long = 0): String =
+        summary(results.count { it.complete }, results.size, durationMs)
+
+    /**
+     * Kurzfassung aus einem gespeicherten Ergebnistext ([format]) – für Chats aus dem Verlauf, in denen nur der Text
+     * und die Zeitstempel erhalten sind. `null`, wenn der Text kein Bericht ist (z. B. Fehlermeldung).
+     */
+    fun summaryOf(text: String, durationMs: Long): String? {
+        val total = HEADER.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+        val incomplete = Regex(Regex.escape("$INCOMPLETE_MARK)\n")).findAll(text).count() +
+            Regex(Regex.escape(")\n$NO_REPORT")).findAll(text).count()
+        return summary((total - incomplete).coerceAtLeast(0), total, durationMs)
+    }
+
+    private fun summary(ok: Int, total: Int, durationMs: Long): String {
+        val base = if (ok == total) "$total Berichte" else "$ok/$total vollständig"
+        return if (durationMs > 0) base + " · " + Durations.format(durationMs) else base
     }
 }
 
@@ -152,9 +176,20 @@ class SubagentLauncher(
         progress.publish()
         val semaphore = Semaphore(settings.subagentParallelism.coerceIn(1, SubagentTask.MAX_TASKS))
         return coroutineScope {
-            tasks.mapIndexed { i, task ->
-                async { semaphore.withPermit { runOne(i, task, tasks.size, model, maxSteps, progress) } }
-            }.awaitAll()
+            // Laufzeiten sekündlich aktualisieren, auch wenn gerade kein Tool-Ereignis kommt (lange Modellantworten)
+            val ticker = launch {
+                while (true) {
+                    delay(TICK_MS)
+                    progress.publish()
+                }
+            }
+            try {
+                tasks.mapIndexed { i, task ->
+                    async { semaphore.withPermit { runOne(i, task, tasks.size, model, maxSteps, progress) } }
+                }.awaitAll()
+            } finally {
+                ticker.cancel()
+            }
         }
     }
 
@@ -186,7 +221,7 @@ class SubagentLauncher(
         } finally {
             synchronized(parent) { parent.usage = parent.usage + conversation.usage }
         }
-        val result = SubagentResult.of(task, conversation, progress.toolCalls(index))
+        val result = SubagentResult.of(task, conversation, progress.toolCalls(index), progress.elapsed(index))
         progress.finished(index, result)
         return result
     }
@@ -220,12 +255,17 @@ class SubagentLauncher(
     companion object {
         const val MIN_STEPS = 5
         const val MAX_STEPS = 200
+        private const val TICK_MS = 1000L
     }
 }
 
-/** Fortschritt aller Sub-Agenten eines Aufrufs; [publish] meldet Kurzfassung und eine Zeile je Sub-Agent. */
+/**
+ * Fortschritt aller Sub-Agenten eines Aufrufs; [publish] meldet Kurzfassung und eine Zeile je Sub-Agent,
+ * jeweils mit der bisherigen bzw. endgültigen Laufzeit.
+ */
 internal class SubagentProgressTracker(
     private val tasks: List<SubagentTask>,
+    private val clock: () -> Long = System::currentTimeMillis,
     private val sink: (summary: String, details: String) -> Unit,
 ) {
     enum class State(val label: String) {
@@ -235,8 +275,15 @@ internal class SubagentProgressTracker(
     private val states = Array(tasks.size) { State.QUEUED }
     private val calls = IntArray(tasks.size)
     private val lastAction = arrayOfNulls<String>(tasks.size)
+    /** Beginn des Aufrufs bzw. je Sub-Agent Start und Ende (0 = noch nicht). */
+    private val createdAt = clock()
+    private val startedAt = LongArray(tasks.size)
+    private val finishedAt = LongArray(tasks.size)
 
-    fun started(i: Int) = update { states[i] = State.RUNNING }
+    fun started(i: Int) = update {
+        states[i] = State.RUNNING
+        startedAt[i] = clock()
+    }
 
     fun toolStarted(i: Int, action: String) = update { lastAction[i] = action.take(MAX_ACTION) }
 
@@ -251,10 +298,21 @@ internal class SubagentProgressTracker(
             else -> State.DONE
         }
         lastAction[i] = null
+        if (startedAt[i] > 0) finishedAt[i] = clock()
     }
 
     @Synchronized
     fun toolCalls(i: Int): Int = calls[i]
+
+    /** Bisherige bzw. endgültige Laufzeit des Sub-Agenten [i] (0 = noch nicht gestartet). */
+    @Synchronized
+    fun elapsed(i: Int): Long = elapsedAt(i, clock())
+
+    private fun elapsedAt(i: Int, now: Long): Long = when {
+        startedAt[i] == 0L -> 0
+        finishedAt[i] > 0 -> finishedAt[i] - startedAt[i]
+        else -> now - startedAt[i]
+    }
 
     fun publish() {
         val (summary, details) = synchronized(this) { render() }
@@ -268,12 +326,16 @@ internal class SubagentProgressTracker(
 
     /** Muss unter der Sperre laufen. */
     internal fun render(): Pair<String, String> {
+        val now = clock()
         val finished = states.count { it != State.QUEUED && it != State.RUNNING }
-        val summary = "$finished/${tasks.size} fertig · ${calls.sum()} Tool-Aufrufe"
+        // Alle fertig: Gesamtdauer bis zum letzten Ende, nicht bis jetzt
+        val end = if (finished == tasks.size) (finishedAt.maxOrNull()?.takeIf { it > 0 } ?: now) else now
+        val summary = "$finished/${tasks.size} fertig · ${calls.sum()} Tool-Aufrufe · ${Durations.format(end - createdAt)}"
         val details = tasks.indices.joinToString("\n") { i ->
             buildString {
                 append('[').append(states[i].label).append("] ").append(i + 1).append(". ").append(tasks[i].title)
                 append(" (").append(tasks[i].kind.label).append(") – ").append(calls[i]).append(" Tool-Aufrufe")
+                if (startedAt[i] > 0) append(" · ").append(Durations.format(elapsedAt(i, now)))
                 lastAction[i]?.takeIf { states[i] == State.RUNNING }?.let { append(" · ").append(it) }
             }
         }
