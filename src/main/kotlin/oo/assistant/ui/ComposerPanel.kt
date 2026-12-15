@@ -680,6 +680,10 @@ private class FadingRow(gap: Int) : JPanel(com.intellij.ui.components.panels.Hor
     override fun getMinimumSize(): Dimension = Dimension(0, super.getMinimumSize().height)
 
     override fun paintChildren(g: java.awt.Graphics) {
+        // Das Layout gibt jedem Eintrag genau seine bevorzugte Breite. Weicht sie ab, ist das Layout veraltet
+        // (z. B. nach einem Lauf, in dem die Auswahl gesperrt war) und der Text würde mit „…“ gekürzt –
+        // dann neu auslegen lassen, statt bis zum nächsten Resize falsch zu zeichnen.
+        if (components.any { it.isVisible && it.width != it.preferredSize.width }) revalidate()
         super.paintChildren(g)
         if (preferredSize.width <= width || width <= 0) return
         val fade = minOf(JBUI.scale(FADE), width)

@@ -73,8 +73,11 @@ open class FlatButton(
     protected open fun onClick() = action()
 
     override fun setEnabled(enabled: Boolean) {
+        val changed = enabled != isEnabled
         super.setEnabled(enabled)
         cursor = Cursor.getPredefinedCursor(if (enabled) Cursor.HAND_CURSOR else Cursor.DEFAULT_CURSOR)
+        // Die bevorzugte Größe hängt vom Zustand ab (Icon bzw. Disabled-Icon), Swing legt dabei aber nicht neu aus
+        if (changed) revalidate()
         repaint()
     }
 

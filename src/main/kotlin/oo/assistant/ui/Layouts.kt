@@ -56,11 +56,27 @@ class StackLayout(private val gap: Int = 0) : LayoutManager {
     }
 
     private fun preferredFor(c: Component, width: Int?): Dimension {
-        if (width != null && width > 0 && c.width != width) {
-            c.setSize(width, c.height.coerceAtLeast(1))
-            if (c is Container) c.doLayout()
+        if (width != null && width > 0 && (c.width != width || !c.isValid)) {
+            if (c.width != width) c.setSize(width, c.height.coerceAtLeast(1))
+            layoutTree(c)
         }
         return c.preferredSize
+    }
+
+    /**
+     * Legt [c] samt *aller* Nachfahren für seine aktuelle Breite aus. Eine Ebene reicht nicht: Umbrechender Text
+     * tiefer im Baum (z. B. Karte → BorderLayout → Stapel → HTML) hätte sonst noch keine Breite und meldet die
+     * Höhe einer einzigen Zeile – die Komponente wird zu niedrig und unten abgeschnitten, bis ein Resize alles
+     * neu auslegt. Angezeigte Komponenten werden regulär validiert (nur ungültige Teile, danach gültig).
+     */
+    private fun layoutTree(c: Component) {
+        if (c !is Container) return
+        if (c.isDisplayable) {
+            c.validate()
+            return
+        }
+        c.doLayout()
+        for (child in c.components) if (child.isVisible) layoutTree(child)
     }
 }
 
