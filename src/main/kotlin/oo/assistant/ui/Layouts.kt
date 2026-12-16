@@ -20,6 +20,7 @@ import javax.swing.text.Position
 import javax.swing.text.StyleConstants
 import javax.swing.text.View
 import javax.swing.text.html.HTML
+import javax.swing.text.html.StyleSheet
 
 /**
  * Vertikaler Stapel: jedes Kind bekommt die volle Breite und seine bevorzugte Höhe *für diese Breite*
@@ -92,16 +93,11 @@ class ScrollablePanel(layout: LayoutManager) : JPanel(layout), Scrollable {
 
 /** HTML-Ansicht mit Zeilenumbruch, deren Höhe von der aktuellen Breite abhängt. */
 class WrappingHtmlPane(private val onLink: (String) -> Unit = {}) : JEditorPane() {
+    /** Stylesheet, mit dem das Editor-Kit gebaut wurde (geteilt, siehe [ChatStyles]). */
+    private var styles: StyleSheet? = null
+
     init {
-        // Wie withWordWrapViewFactory() (Standard-Erweiterungen + WORD_WRAP in derselben Reihenfolge), aber Bilder,
-        // Objekte und Formularelemente werden nie dargestellt: Swing würde Bild-URLs sonst selbst nachladen bzw.
-        // classid-Klassen instanziieren. Die erste Erweiterung mit Ergebnis gewinnt – daher steht BLOCK_EMBEDDED vorn.
-        val ext = ExtendableHTMLViewFactory.Extensions
-        editorKit = HTMLEditorKitBuilder().replaceViewFactoryExtensions(
-            BLOCK_EMBEDDED,
-            ext.ICONS, ext.HIDPI_IMAGES, ext.INLINE_VIEW_EX, ext.WBR_SUPPORT, ext.PARAGRAPH_VIEW_EX,
-            ext.LINE_VIEW_EX, ext.BLOCK_VIEW_EX, ext.FORM_VIEW_EX, ext.WORD_WRAP,
-        ).build()
+        installKit()
         isEditable = false
         isOpaque = false
         border = JBUI.Borders.empty()
@@ -116,21 +112,63 @@ class WrappingHtmlPane(private val onLink: (String) -> Unit = {}) : JEditorPane(
 
     private var lastHtml: String? = null
 
+    /** Höhe für [cachedWidth]; -1 = neu berechnen (Text, Schrift oder Layout geändert). */
+    private var cachedWidth = -1
+    private var cachedHeight = 0
+
+    /**
+     * Wie withWordWrapViewFactory() (Standard-Erweiterungen + WORD_WRAP in derselben Reihenfolge), aber Bilder,
+     * Objekte und Formularelemente werden nie dargestellt: Swing würde Bild-URLs sonst selbst nachladen bzw.
+     * classid-Klassen instanziieren. Die erste Erweiterung mit Ergebnis gewinnt – daher steht BLOCK_EMBEDDED vorn.
+     * Das Chat-Stylesheet ist für alle Ansichten dasselbe und wird nur einmal geparst (nicht je Dokument).
+     */
+    private fun installKit() {
+        val sheet = ChatStyles.sheet()
+        styles = sheet
+        val ext = ExtendableHTMLViewFactory.Extensions
+        editorKit = HTMLEditorKitBuilder().replaceViewFactoryExtensions(
+            BLOCK_EMBEDDED,
+            ext.ICONS, ext.HIDPI_IMAGES, ext.INLINE_VIEW_EX, ext.WBR_SUPPORT, ext.PARAGRAPH_VIEW_EX,
+            ext.LINE_VIEW_EX, ext.BLOCK_VIEW_EX, ext.FORM_VIEW_EX, ext.WORD_WRAP,
+        ).withStyleSheet(sheet).build()
+    }
+
     fun setHtml(html: String) {
-        if (html == lastHtml) return
+        // Schriftgröße oder Theme geändert: neues Stylesheet
+        val stale = styles !== ChatStyles.sheet()
+        if (html == lastHtml && !stale) return
+        if (stale) installKit()
         lastHtml = html
+        cachedWidth = -1
         text = html
     }
 
+    /**
+     * Höhe für die aktuelle Breite. Zwischengespeichert: Die Berechnung legt den ganzen HTML-Baum für eine unendliche
+     * Höhe aus (und das Zeichnen danach wieder für die echte) – bei jedem Layout des Chats wäre das für jede Ansicht
+     * auf dem Pfad erneut fällig. Text-, Schrift- und Layoutänderungen invalidieren die Komponente und damit den Wert.
+     */
     override fun getPreferredSize(): Dimension {
         val w = width
         if (w <= 0) return super.getPreferredSize()
-        // Höhe für aktuelle Breite berechnen
-        val view = getUI().getRootView(this)
-        view.setSize(w.toFloat(), Float.MAX_VALUE)
-        val h = view.getPreferredSpan(javax.swing.text.View.Y_AXIS).toInt()
-        val insets = insets
-        return Dimension(w, h + insets.top + insets.bottom)
+        if (w != cachedWidth) {
+            val view = getUI().getRootView(this)
+            view.setSize(w.toFloat(), Float.MAX_VALUE)
+            val insets = insets
+            cachedHeight = view.getPreferredSpan(javax.swing.text.View.Y_AXIS).toInt() + insets.top + insets.bottom
+            cachedWidth = w
+        }
+        return Dimension(w, cachedHeight)
+    }
+
+    override fun invalidate() {
+        cachedWidth = -1
+        super.invalidate()
+    }
+
+    override fun setFont(font: java.awt.Font?) {
+        cachedWidth = -1
+        super.setFont(font)
     }
 
     private companion object {
@@ -144,27 +182,68 @@ class WrappingHtmlPane(private val onLink: (String) -> Unit = {}) : JEditorPane(
     }
 }
 
-/** Caret, dessen Markierung beim Fokusverlust sichtbar bleibt (Aufheben übernimmt der Chat). */
+/**
+ * Gemeinsames Stylesheet aller Chat-HTML-Ansichten. Früher stand das CSS in jedem Dokument und wurde für jede Ansicht
+ * neu geparst; jetzt verweisen alle Dokumente auf dieses eine (neu aufgebaut, sobald sich [ChatTheme.css] ändert,
+ * z. B. Schriftgröße oder Theme).
+ */
+object ChatStyles {
+    private var key: List<Any?>? = null
+    private var sheet: StyleSheet? = null
+
+    /** Standardregeln der IDE (wie bei einem Editor-Kit ohne eigenes Stylesheet). */
+    private val defaults: StyleSheet by lazy { HTMLEditorKitBuilder().build().styleSheet }
+
+    fun sheet(): StyleSheet {
+        // Alles, wovon [ChatTheme.css] abhängt – billiger zu prüfen als das CSS jedes Mal neu zu erzeugen
+        val current = listOf(
+            oo.assistant.settings.AssistantSettings.get().chatFontSize, com.intellij.ui.scale.JBUIScale.scale(1f),
+            com.intellij.util.ui.UIUtil.getLabelForeground().rgb, com.intellij.util.ui.UIUtil.getPanelBackground().rgb,
+            com.intellij.util.ui.UIUtil.getContextHelpForeground().rgb, JBUI.CurrentTheme.Link.Foreground.ENABLED.rgb,
+            com.intellij.util.ui.JBFont.label().family, ChatTheme.editorFontName(),
+        )
+        sheet?.let { if (current == key) return it }
+        return StyleSheet().also {
+            it.addStyleSheet(defaults)
+            it.addRule(ChatTheme.css())
+            key = current
+            sheet = it
+        }
+    }
+}
+
+/**
+ * Caret, dessen Markierung beim Fokusverlust sichtbar bleibt (Aufheben übernimmt der Chat).
+ *
+ * Zum Caret gescrollt wird nur, während mit der Maus markiert wird (Auto-Scroll beim Ziehen über den Rand). Sonst
+ * würde jede Textänderung den Chat verschieben: [WrappingHtmlPane.setHtml] setzt den Caret neu, und DefaultCaret ruft
+ * danach scrollRectToVisible auf – das legt den ganzen Chat neu aus und zieht die Ansicht zur aktualisierten Nachricht
+ * (z. B. bei jedem Stream-Update, auch von Sub-Agenten), während der Nutzer woanders liest oder scrollt. Ebenso
+ * springt der Chat beim Aufheben einer Markierung nicht zurück zu ihr.
+ */
 internal class KeepSelectionCaret : javax.swing.text.DefaultCaret() {
-    /** Nächstes Nachführen der Sichtbarkeit unterdrücken (Markierung wird von außen aufgehoben). */
-    private var quiet = false
+    /** Linke Maustaste in dieser Ansicht gedrückt (Markieren läuft). */
+    private var selecting = false
 
     override fun setSelectionVisible(visible: Boolean) = super.setSelectionVisible(true)
 
-    /**
-     * Hebt die Markierung auf, ohne zum Caret zu scrollen. Sonst springt der Chat beim Markieren in einer
-     * anderen Nachricht zurück zur alten Markierung, wenn diese inzwischen aus dem Sichtbereich gescrollt wurde.
-     */
+    override fun mousePressed(e: java.awt.event.MouseEvent) {
+        selecting = javax.swing.SwingUtilities.isLeftMouseButton(e)
+        super.mousePressed(e)
+    }
+
+    override fun mouseReleased(e: java.awt.event.MouseEvent) {
+        super.mouseReleased(e)
+        selecting = false
+    }
+
+    /** Hebt die Markierung auf (ohne zum Caret zu scrollen, siehe [adjustVisibility]). */
     fun clearSelectionQuietly() {
-        if (dot == mark) return
-        quiet = true
-        dot = dot
-        // DefaultCaret führt die Sichtbarkeit per invokeLater nach – danach wieder normal verhalten
-        javax.swing.SwingUtilities.invokeLater { quiet = false }
+        if (dot != mark) dot = dot
     }
 
     override fun adjustVisibility(nloc: java.awt.Rectangle) {
-        if (!quiet) super.adjustVisibility(nloc)
+        if (selecting) super.adjustVisibility(nloc)
     }
 }
 

@@ -79,6 +79,10 @@ private const val GUIDE_GAP = 12
 /**
  * Verlauf eines Sub-Agenten wie im Chat: Antworten als Markdown, aufeinanderfolgende Tool-Aufrufe als einklappbare
  * Karte, Hinweise als Zeile. Live (Stream, Tool-Ergebnisse) und aus dem gespeicherten Verlauf.
+ *
+ * Aufgebaut wird erst beim ersten Aufklappen ([ensureBuilt]): Bis dahin werden die Änderungen nur gesammelt. Lange
+ * Analysen haben viele Sub-Agenten mit Dutzenden Nachrichten – deren Ansichten (HTML, Code-Editoren) würden sonst für
+ * jeden Chat sofort erzeugt, auch wenn sie nie jemand aufklappt.
  */
 class TranscriptView(private val project: Project, private val presenter: ToolPresenter) :
     JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))) {
@@ -86,6 +90,13 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
     private var streaming: AssistantMessageView? = null
     private var pendingText: String? = null
     private val owners = HashMap<String, ToolGroupView>()
+
+    /** Ansichten erzeugt; vorher landen alle Änderungen in [deferred]. */
+    private var built = false
+    private val deferred = ArrayList<() -> Unit>()
+
+    /** Stream-Text gebündelt anzeigen (wie im Haupt-Chat): mehrere Sub-Agenten streamen gleichzeitig. */
+    private val flushTimer = javax.swing.Timer(FLUSH_MS) { flush() }.apply { isRepeats = false }
 
     /** Mindestens eine Nachricht angezeigt (dann wird ein gespeicherter Verlauf nicht erneut eingefügt). */
     var hasMessages = false
@@ -95,7 +106,20 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
         isOpaque = false
     }
 
-    fun streamStarted() {
+    /** Erzeugt die Ansichten für alle bisher gesammelten Änderungen (beim ersten Aufklappen). */
+    fun ensureBuilt() {
+        if (built) return
+        built = true
+        deferred.forEach { it() }
+        deferred.clear()
+        changed()
+    }
+
+    private fun whenBuilt(op: () -> Unit) {
+        if (built) op() else deferred += op
+    }
+
+    fun streamStarted() = whenBuilt {
         // Wiederholte Anfrage (z. B. nach Komprimierung): leere Ansicht des Fehlversuchs entfernen
         streaming?.let { if (pendingText.isNullOrBlank()) remove(it) }
         pendingText = null
@@ -104,21 +128,48 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
     }
 
     fun streamDelta(text: String) {
+        if (!built) {
+            // Nur den neuesten Stand merken (jedes Delta enthält den ganzen bisherigen Text)
+            (deferred.lastOrNull() as? DeltaOp)?.let { it.text = text } ?: deferred.add(DeltaOp(text))
+            return
+        }
         pendingText = text
         // Eingeklappt: erst beim Aufklappen (bzw. mit der fertigen Nachricht) rendern
-        if (isShowing) flush()
+        if (isShowing && !flushTimer.isRunning) flushTimer.start()
+    }
+
+    private inner class DeltaOp(var text: String) : () -> Unit {
+        override fun invoke() {
+            pendingText = text
+        }
     }
 
     /** Zurückgehaltenen Stream-Text anzeigen (nach dem Aufklappen). */
     fun flush() {
+        if (!built) return
         val text = pendingText ?: return
-        streaming?.setMarkdown(text) ?: return
+        val view = streaming ?: return
+        val start = System.nanoTime()
+        view.setMarkdown(text)
+        flushTimer.initialDelay = adaptiveDelay(start, FLUSH_MS)
         changed()
     }
 
     fun add(msg: ChatMessage, live: Boolean) {
+        hasMessages = true
+        whenBuilt { addNow(msg, live) }
+    }
+
+    /** Gespeicherter Verlauf (aus dem Chat-Verlauf); aufgebaut wird er erst beim Aufklappen. */
+    fun setHistory(messages: List<ChatMessage>) {
+        if (hasMessages) return
+        messages.forEach { add(it, live = false) }
+    }
+
+    private fun addNow(msg: ChatMessage, live: Boolean) {
         when (msg.role) {
             Role.ASSISTANT -> {
+                flushTimer.stop()
                 val view = streaming ?: AssistantMessageView(project, compact = true).also { add(it) }
                 streaming = null
                 pendingText = null
@@ -127,7 +178,7 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
                 for (call in msg.toolCalls) {
                     // Aufeinanderfolgende Tool-Aufrufe (auch über mehrere Antworten ohne Text) landen in einer Karte
                     val group = (components.lastOrNull { it.isVisible } as? ToolGroupView) ?: ToolGroupView().also { add(it) }
-                    group.add(call, presenter.describe(call), presenter.icon(call))
+                    group.add(call) { presenter.describe(call) to presenter.icon(call) }
                     owners[call.id] = group
                 }
             }
@@ -140,15 +191,15 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
             }
             Role.USER -> {}
         }
-        hasMessages = true
         changed()
     }
 
-    fun setToolResult(id: String, result: ToolResult) {
+    fun setToolResult(id: String, result: ToolResult) = whenBuilt {
         owners[id]?.setResult(id, result)
     }
 
-    fun stopRunning() {
+    fun stopRunning() = whenBuilt {
+        flushTimer.stop()
         streaming?.let { if (pendingText.isNullOrBlank()) remove(it) else flush() }
         streaming = null
         components.filterIsInstance<ToolGroupView>().forEach { it.stopRunning() }
@@ -156,8 +207,13 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
     }
 
     private fun changed() {
+        if (!built) return
         revalidate()
         repaint()
+    }
+
+    private companion object {
+        const val FLUSH_MS = 120
     }
 }
 
@@ -221,6 +277,7 @@ class SubagentRunView(
     }
 
     fun toggle() {
+        if (!expanded) transcript.ensureBuilt()
         bodyHolder.isVisible = !bodyHolder.isVisible
         chevron.icon = if (expanded) AllIcons.General.ChevronDown else AllIcons.General.ChevronRight
         updateAction()
@@ -288,9 +345,12 @@ class SubagentRunView(
     /** Auftrag an den Sub-Agenten: einklappbar, standardmäßig nur der Anfang. */
     private class BriefView(text: String) : JPanel(StackLayout(JBUI.scale(2))) {
         private val chevron = JBLabel(AllIcons.General.ChevronRight)
-        private val full = indented(WrappingHtmlPane().apply {
-            setHtml(MarkdownHtml.plain(text).replace("<body>", "<body style=\"color: ${ColorUtil.toHtmlColor(ChatTheme.muted)}\">"))
-        }, top = 2).apply { isVisible = false }
+        /** Volltext erst beim ersten Aufklappen erzeugen. */
+        private val full by lazy {
+            indented(WrappingHtmlPane().apply {
+                setHtml(MarkdownHtml.plain(text).replace("<body>", "<body style=\"color: ${ColorUtil.toHtmlColor(ChatTheme.muted)}\">"))
+            }, top = 2).apply { isVisible = false }.also { add(it) }
+        }
 
         init {
             isOpaque = false
@@ -307,7 +367,6 @@ class SubagentRunView(
                 repaint()
             }
             add(row)
-            add(full)
         }
 
         companion object {
@@ -324,15 +383,17 @@ class SubagentsView(
     private val project: Project,
     private val presenter: ToolPresenter,
     call: ToolCall,
+    /** Aus dem Verlauf geladen: eingeklappt anzeigen (Verläufe werden erst beim Aufklappen aufgebaut). */
+    collapsed: Boolean = false,
 ) : JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER))) {
 
     private val tasks: List<SubagentTask> = presenter.args(call)?.let { runCatching { SubagentTask.parseAll(it) }.getOrNull() }.orEmpty()
-    private val chevron = JBLabel(AllIcons.General.ChevronDown)
+    private val chevron = JBLabel(if (collapsed) AllIcons.General.ChevronRight else AllIcons.General.ChevronDown)
     private val title = JBLabel().apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }
     private val status = plainLabel().apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }
     private val spinner = JBLabel(AnimatedIcon.Default.INSTANCE)
     private val runsPanel = JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER))).apply { isOpaque = false }
-    private val bodyHolder = indented(runsPanel, top = 2)
+    private val bodyHolder = indented(runsPanel, top = 2).apply { isVisible = !collapsed }
     private val runs = ArrayList<SubagentRunView>()
     private var hasResult = false
     private var stopped = false
@@ -357,8 +418,8 @@ class SubagentsView(
         add(header)
         add(bodyHolder)
         tasks.forEachIndexed { i, _ -> run(i) }
-        // Nur ein Sub-Agent: gleich seinen Verlauf zeigen
-        if (tasks.size == 1) runs.single().toggle()
+        // Nur ein laufender Sub-Agent: gleich seinen Verlauf zeigen
+        if (tasks.size == 1 && !collapsed) runs.single().toggle()
         updateHeader()
     }
 
@@ -407,7 +468,7 @@ class SubagentsView(
         transcripts.forEachIndexed { i, t ->
             val run = run(i, t)
             run.setStatus(SubagentStatus.of(t))
-            if (!run.transcript.hasMessages) t.messages.forEach { run.transcript.add(it, live = false) }
+            run.transcript.setHistory(t.messages)
             run.setChangedFiles(t.changedFiles)
             run.transcript.stopRunning()
         }

@@ -212,7 +212,8 @@ class CompactionView(project: Project, text: String, compaction: Compaction) : J
 
 /**
  * Aufeinanderfolgende Tool-Aufrufe als eine einklappbare Karte.
- * Eingeklappt (Standard) ist nur eine Zeile mit der Anzahl sichtbar.
+ * Eingeklappt (Standard) ist nur eine Zeile mit der Anzahl sichtbar; die Zeilen der Aufrufe entstehen erst beim
+ * ersten Aufklappen (lange Analysen haben Hunderte Aufrufe, die meist niemand ansieht).
  */
 class ToolGroupView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.cardBackground) {
     private val chevron = JBLabel(AllIcons.General.ChevronRight)
@@ -223,9 +224,16 @@ class ToolGroupView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.c
         isVisible = false
         border = JBUI.Borders.empty(0, ROW_INSET, ROW_INSET, ROW_INSET)
     }
-    private val calls = LinkedHashMap<String, ToolCallView>()
+    private val calls = LinkedHashMap<String, Entry>()
     private var expanded = false
     private var stopped = false
+
+    /** Ein Aufruf: Daten immer, Zeile ([view]) erst nach dem Aufklappen. */
+    private class Entry(val call: ToolCall, val info: () -> Pair<String, Icon>) {
+        var result: ToolResult? = null
+        var cancelled = false
+        var view: ToolCallView? = null
+    }
 
     init {
         val header = RoundedPanel(BorderLayout(JBUI.scale(6), 0), ChatTheme.RADIUS, fill = null).apply {
@@ -242,42 +250,56 @@ class ToolGroupView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.c
 
     fun owns(id: String) = calls.containsKey(id)
 
-    fun add(call: ToolCall, description: String, icon: Icon): ToolCallView {
-        calls[call.id]?.let { return it }
+    /** [info]: Beschreibung und Icon des Aufrufs – erst für die Zeile beim Aufklappen berechnet. */
+    fun add(call: ToolCall, info: () -> Pair<String, Icon>) {
+        if (calls.containsKey(call.id)) return
         stopped = false
-        val view = ToolCallView(call, description, icon) { revalidateUp() }
-        calls[call.id] = view
-        list.add(view)
+        val entry = Entry(call, info)
+        calls[call.id] = entry
+        if (expanded) createView(entry)
         updateHeader()
         revalidateUp()
-        return view
     }
 
     fun setResult(id: String, result: ToolResult, onlyIfMissing: Boolean = false) {
-        val view = calls[id] ?: return
-        if (onlyIfMissing && view.hasResult) return
-        view.setResult(result)
+        val entry = calls[id] ?: return
+        if (onlyIfMissing && entry.result != null) return
+        entry.result = result
+        entry.view?.setResult(result)
         updateHeader()
     }
 
     /** Lauf beendet: offene Aufrufe nicht mehr als laufend anzeigen. */
     fun stopRunning() {
         stopped = true
-        calls.values.filter { !it.hasResult }.forEach { it.markCancelled() }
+        calls.values.filter { it.result == null }.forEach {
+            it.cancelled = true
+            it.view?.markCancelled()
+        }
         updateHeader()
     }
 
     internal fun toggleExpanded() {
         expanded = !expanded
+        if (expanded) calls.values.filter { it.view == null }.forEach { createView(it) }
         list.isVisible = expanded
         chevron.icon = if (expanded) AllIcons.General.ChevronDown else AllIcons.General.ChevronRight
         revalidateUp()
     }
 
+    private fun createView(entry: Entry) {
+        val (description, icon) = entry.info()
+        val view = ToolCallView(entry.call, description, icon) { revalidateUp() }
+        entry.result?.let { view.setResult(it) }
+        if (entry.cancelled) view.markCancelled()
+        entry.view = view
+        list.add(view)
+    }
+
     private fun updateHeader() {
         val count = calls.size
-        val errors = calls.values.count { it.isError }
-        val running = !stopped && calls.values.any { !it.hasResult }
+        val errors = calls.values.count { it.result?.isError == true }
+        val running = !stopped && calls.values.any { it.result == null }
         title.text = buildString {
             append(count).append(if (count == 1) " Tool-Aufruf" else " Tool-Aufrufe")
             if (errors > 0) append(" · ").append(errors).append(if (errors == 1) " Fehler" else " Fehler")
@@ -299,32 +321,42 @@ private const val CALL_INDENT = ChatTheme.PAD_H - 2 + 16 + 6
 /** Abstand der Tool-Zeilen zum Kartenrand (für die abgerundete Hover-Fläche). */
 private const val ROW_INSET = 4
 
-/** Ein Tool-Aufruf innerhalb einer [ToolGroupView]: Icon, Name, Ziel, Status; Klick zeigt das Ergebnis. */
+/**
+ * Ein Tool-Aufruf innerhalb einer [ToolGroupView]: Icon, Name, Ziel, Status; Klick zeigt das Ergebnis.
+ * Name und Ziel ohne HTML-Label (Swing würde für jedes ein HTML-Dokument parsen); das Ergebnisfeld entsteht erst beim
+ * ersten Aufklappen.
+ */
 class ToolCallView(
     val call: ToolCall,
     description: String,
     icon: Icon,
     private val onToggle: () -> Unit,
 ) : JPanel(StackLayout(0)) {
-    private val label = JBLabel("", icon, JBLabel.LEFT).apply {
+    private val label = object : com.intellij.ui.SimpleColoredComponent() {
+        // Höhe wie ein Label (Schrift bzw. Icon) – SimpleColoredComponent rechnet etwas Luft dazu
+        override fun getPreferredSize(): Dimension = super.getPreferredSize().also {
+            it.height = maxOf(getFontMetrics(font).height, icon?.iconHeight ?: 0)
+        }
+    }.apply {
+        isOpaque = false
         font = ChatTheme.smallFont()
+        ipad = JBUI.emptyInsets()
         iconTextGap = JBUI.scale(6)
-        text = "<html><nobr>${esc(call.name)}&nbsp;&nbsp;<span style=\"color:${hex(ChatTheme.muted)}\">${esc(description.take(140))}</span></nobr></html>"
+        this.icon = icon
+        // Fremdtext (Pfade, Suchbegriffe): SimpleColoredComponent interpretiert kein HTML
+        append(call.name)
+        append("  " + description.take(140).replace(WHITESPACE, " "), com.intellij.ui.SimpleTextAttributes(com.intellij.ui.SimpleTextAttributes.STYLE_PLAIN, ChatTheme.muted))
     }
     /** Zusammenfassung des Tool-Ergebnisses – nie als HTML interpretieren. */
     private val status = plainLabel("…").apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }
-    private val details = JBTextArea().apply {
-        isEditable = false
-        lineWrap = true
+    private val detailsHolder = JPanel(BorderLayout()).apply {
         isOpaque = false
-        font = ChatTheme.monoFont(ChatTheme.codeFontSize() - com.intellij.ui.scale.JBUIScale.scale(1f))
-        foreground = ChatTheme.foreground
-        border = JBUI.Borders.empty(ChatTheme.PAD_V - 2, ChatTheme.PAD_H - 2)
+        border = JBUI.Borders.empty(2, CALL_INDENT - ROW_INSET, 4, ChatTheme.PAD_H - ROW_INSET)
     }
-    private val detailsCard = RoundedPanel(BorderLayout(), ChatTheme.RADIUS - 4, ChatTheme.codeBackground).apply {
-        add(details, BorderLayout.CENTER)
-        isVisible = false
-    }
+    /** Ergebnisfeld, erst beim ersten Aufklappen erzeugt. */
+    private var detailsCard: JComponent? = null
+    /** Ergebnistext für die Details. */
+    private var detailText: String? = null
 
     var hasResult = false
         private set
@@ -340,16 +372,34 @@ class ToolCallView(
         }
         row.onClick(onHover = { row.fill = if (it && hasResult) ChatTheme.surface(2) else null; row.repaint() }) {
             if (hasResult) {
-                detailsCard.isVisible = !detailsCard.isVisible
+                val card = detailsCard ?: createDetails().also {
+                    it.isVisible = false
+                    detailsCard = it
+                    detailsHolder.add(it, BorderLayout.CENTER)
+                }
+                card.isVisible = !card.isVisible
                 onToggle()
             }
         }
         add(row)
-        add(JPanel(BorderLayout()).apply {
+        add(detailsHolder)
+    }
+
+    private fun createDetails(): JComponent {
+        val details = JBTextArea().apply {
+            // Caret bleibt am Anfang: sonst scrollt der Chat beim Aufklappen zum Ende des Ergebnisses
+            (caret as? javax.swing.text.DefaultCaret)?.updatePolicy = javax.swing.text.DefaultCaret.NEVER_UPDATE
+            isEditable = false
+            lineWrap = true
             isOpaque = false
-            border = JBUI.Borders.empty(2, CALL_INDENT - ROW_INSET, 4, ChatTheme.PAD_H - ROW_INSET)
-            add(detailsCard, BorderLayout.CENTER)
-        })
+            font = ChatTheme.monoFont(ChatTheme.codeFontSize() - com.intellij.ui.scale.JBUIScale.scale(1f))
+            foreground = ChatTheme.foreground
+            border = JBUI.Borders.empty(ChatTheme.PAD_V - 2, ChatTheme.PAD_H - 2)
+            text = detailText.orEmpty()
+        }
+        return RoundedPanel(BorderLayout(), ChatTheme.RADIUS - 4, ChatTheme.codeBackground).apply {
+            add(details, BorderLayout.CENTER)
+        }
     }
 
     fun setResult(result: ToolResult) {
@@ -357,7 +407,15 @@ class ToolCallView(
         isError = result.isError
         status.text = (result.summary ?: if (result.isError) "Fehler" else "ok").take(60)
         status.foreground = if (result.isError) ChatTheme.error else ChatTheme.muted
-        details.text = result.text.take(8000).trimEnd()
+        detailText = result.text.take(8000).trimEnd()
+        // Bereits erzeugtes Feld ersetzen (Sichtbarkeit bleibt)
+        detailsCard?.let { old ->
+            detailsCard = createDetails().also {
+                it.isVisible = old.isVisible
+                detailsHolder.remove(old)
+                detailsHolder.add(it, BorderLayout.CENTER)
+            }
+        }
         toolTipText = "Klicken für Details"
     }
 
@@ -366,8 +424,9 @@ class ToolCallView(
         status.text = "abgebrochen"
     }
 
-    private fun esc(s: String) = com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(s)
-    private fun hex(c: java.awt.Color) = com.intellij.ui.ColorUtil.toHtmlColor(c)
+    private companion object {
+        val WHITESPACE = Regex("\\s+")
+    }
 }
 
 /** Antwort des Assistenten: Markdown-Text und Code-Blöcke. Unsichtbar, solange kein Text vorhanden ist. */

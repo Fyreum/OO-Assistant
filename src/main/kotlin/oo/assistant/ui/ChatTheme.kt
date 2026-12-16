@@ -150,10 +150,13 @@ object ChatTheme {
         ".sev-$level { font-weight: bold; color: ${ColorUtil.toHtmlColor(color)}; background-color: ${ColorUtil.toHtmlColor(tint)}; }"
     }
 
-    /** Vollständiges HTML-Dokument mit Stylesheet. Der erste Block bekommt keinen oberen Abstand. */
+    /**
+     * Vollständiges HTML-Dokument; das Stylesheet ([css]) liefert die Ansicht ([WrappingHtmlPane], geteilt über
+     * [ChatStyles]). Der erste Block bekommt keinen oberen Abstand.
+     */
     fun document(bodyHtml: String): String {
         val body = FIRST_BLOCK.replaceFirst(bodyHtml.trimStart(), "<$1 class=\"first\"")
-        return "<html><head><style>${css()}</style></head><body>$body</body></html>"
+        return "<html><head></head><body>$body</body></html>"
     }
 
     private val FIRST_BLOCK = Regex("^<(p|h[1-6]|ul|ol|table|blockquote)(?=[ >])")

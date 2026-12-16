@@ -262,4 +262,12 @@ Visuelle Kontrolle ohne IDE-Start (rendert PNGs nach `build/ui-preview/`, helles
 OO_UI_PREVIEW=1 ./gradlew test --tests "*ChatPreviewTest*" -PplatformLocalPath="..."
 ```
 
+Große Chats bleiben flüssig, weil nur aufgebaut wird, was man sieht: Beim Öffnen nur die letzten Runden (ältere beim
+Hochscrollen, `ui/ChatWindowing.kt`), Verläufe von Sub-Agenten und Zeilen von Tool-Gruppen erst beim Aufklappen. Alle
+HTML-Ansichten teilen ein Stylesheet. Messwerte für einen großen Analyse-Chat (Präfix `PERF`):
+
+```bash
+OO_PERF=1 OO_UI_PREVIEW=1 ./gradlew test --tests "*ChatPerfTest*" --rerun -i
+```
+
 Weitere Tools können andere Plugins über den Extension Point `oo.assistant.toolProvider` beisteuern.

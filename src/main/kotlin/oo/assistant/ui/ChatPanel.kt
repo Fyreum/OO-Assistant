@@ -75,6 +75,8 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     /** Wir setzen die Scrollposition gerade selbst (kein Nutzer-Scrollen). */
     private var autoScrolling = false
     private var lastScrollValue = 0
+    /** Ein Scrollen ans Ende ist bereits eingeplant. */
+    private var scrollPending = false
 
     private val scroll = JBScrollPane(messages).apply {
         border = JBUI.Borders.empty()
@@ -86,10 +88,23 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             val bar = verticalScrollBar
             if (bar.value == lastScrollValue) return@addChangeListener
             lastScrollValue = bar.value
-            if (!autoScrolling) followBottom = isAtBottom()
+            if (!autoScrolling) {
+                followBottom = isAtBottom()
+                maybeLoadOlder()
+            }
         }
         // Mausrad nach oben sofort werten – sonst holt ein Stream-Update die (ggf. animierte) Bewegung zurück
-        addMouseWheelListener { e -> if (e.preciseWheelRotation < 0) followBottom = false }
+        // Ganz oben ändert das Mausrad den Wert nicht mehr – dann direkt ältere Runden nachladen
+        addMouseWheelListener { e ->
+            if (e.preciseWheelRotation < 0) {
+                followBottom = false
+                if (verticalScrollBar.value == 0) maybeLoadOlder()
+            }
+        }
+        // Höher gewordenes Fenster bzw. erstes Layout: evtl. passen weitere ältere Runden hinein
+        viewport.addComponentListener(object : java.awt.event.ComponentAdapter() {
+            override fun componentResized(e: java.awt.event.ComponentEvent) = maybeLoadOlder()
+        })
     }
     /** Titel kann vom Modell stammen – nie als HTML interpretieren. */
     private val titleLabel = plainLabel().apply { border = JBUI.Borders.emptyLeft(ChatTheme.OUTER) }
@@ -148,13 +163,21 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     /** Zeitpunkt der Nachricht, die einen Tool-Aufruf angefordert hat (Dauer der Sub-Agenten aus dem Verlauf). */
     private val toolCallStarts = HashMap<String, Long>()
 
+    /** Index der ersten aufgebauten Nachricht; davor liegende werden erst beim Hochscrollen aufgebaut. */
+    private var renderedFrom = 0
+    /** Nachladen älterer Runden ist bereits eingeplant. */
+    private var loadingOlder = false
+
+    /** Container, in den [render] gerade einfügt: der Chat, beim Nachladen älterer Runden ein Zwischencontainer. */
+    private var target: JPanel = messages
+
     private var streamingView: AssistantMessageView? = null
     private var pendingStreamText: String? = null
     private val toolOwners = HashMap<String, ToolGroupView>()
     /** `run_subagents`-Aufrufe (Call-ID → Ansicht mit den Verläufen der Sub-Agenten). */
     private val subagentViews = HashMap<String, SubagentsView>()
     private val questionLogs = HashMap<String, QuestionLogView>()
-    private val streamTimer = Timer(70) { flushStream() }.apply { isRepeats = false }
+    private val streamTimer = Timer(STREAM_MS) { flushStream() }.apply { isRepeats = false }
 
     /** Tool-Liste für die Beschreibung der Aufrufe (einmal pro Panel statt pro Zeile). */
     private val presenter = ToolPresenter(project)
@@ -624,6 +647,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
     private fun renderConversation() {
         messages.removeAll()
+        loadingOlder = false
         toolOwners.clear()
         subagentViews.clear()
         questionLogs.clear()
@@ -641,18 +665,85 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         updateReasoningLevels()
         if (conv.messages.isEmpty()) messages.add(welcomeView())
         val history = synchronized(conv) { conv.messages.toList() }
-        // Dauer jeder abgeschlossenen Antwort direkt hinter ihrer letzten Nachricht (eine laufende ist noch offen)
-        val open = if (service.isRunning) history.indexOfLast { it.role == Role.USER && it.runId == null } else -1
-        val turns = ResponseTimes.turns(history).filter { it.userIndex != open }.associateBy { it.endIndex }
-        history.forEachIndexed { i, msg ->
-            render(msg, live = false, index = i)
-            turns[i]?.let { showDuration(it) }
-        }
+        // Große Chats: nur die letzten Runden sofort aufbauen, ältere beim Hochscrollen (siehe loadOlder)
+        renderedFrom = ChatWindowing.chunkStart(history, history.size)
+        renderRange(history, renderedFrom, history.size)
         if (!service.isRunning) stopRunningViews()
         updateContinueButtons()
         messages.revalidate()
         messages.repaint()
         scrollToBottom(force = true)
+        SwingUtilities.invokeLater { maybeLoadOlder() }
+    }
+
+    /** Baut die Nachrichten [from] bis [to] (exklusiv) in [target] auf, samt Dauer abgeschlossener Antworten. */
+    private fun renderRange(history: List<ChatMessage>, from: Int, to: Int) {
+        // Dauer jeder abgeschlossenen Antwort direkt hinter ihrer letzten Nachricht (eine laufende ist noch offen)
+        val open = if (service.isRunning) history.indexOfLast { it.role == Role.USER && it.runId == null } else -1
+        val turns = ResponseTimes.turns(history).filter { it.userIndex != open }.associateBy { it.endIndex }
+        for (i in from until to) {
+            render(history[i], live = false, index = i)
+            turns[i]?.let { showDuration(it) }
+        }
+    }
+
+    // ------------------------------------------------------------------ Ältere Nachrichten nachladen
+
+    /** Steht die Ansicht (fast) oben und gibt es noch nicht aufgebaute Nachrichten, die nächsten davor aufbauen. */
+    private fun maybeLoadOlder() {
+        if (renderedFrom <= 0 || loadingOlder) return
+        // Noch nicht ausgelegt (Tool-Fenster verborgen): später, sobald der Viewport eine Größe hat
+        if (scroll.viewport.height <= 0 || scroll.verticalScrollBar.value > scroll.viewport.height) return
+        loadingOlder = true
+        SwingUtilities.invokeLater {
+            loadingOlder = false
+            if (renderedFrom > 0 && scroll.verticalScrollBar.value <= scroll.viewport.height) loadOlder()
+        }
+    }
+
+    /**
+     * Baut die Runden vor [renderedFrom] auf und fügt sie oben ein. Die Scrollposition wird um die neue Höhe
+     * verschoben, damit der sichtbare Inhalt an seinem Platz bleibt.
+     */
+    private fun loadOlder() {
+        if (renderedFrom <= 0) return
+        val conv = service.current
+        val history = synchronized(conv) { conv.messages.toList() }
+        val to = renderedFrom.coerceAtMost(history.size)
+        val from = ChatWindowing.chunkStart(history, to)
+        val chunk = JPanel(StackLayout(0))
+        target = chunk
+        try {
+            renderRange(history, from, to)
+        } finally {
+            target = messages
+        }
+        // Ältere Runden sind abgeschlossen: nichts davon als laufend anzeigen
+        for (c in chunk.components) when (c) {
+            is ToolGroupView -> c.stopRunning()
+            is SubagentsView -> c.stopRunning()
+            is QuestionLogView -> c.stopRunning()
+        }
+        val bar = scroll.verticalScrollBar
+        val oldValue = bar.value
+        val oldHeight = messages.height
+        val views = chunk.components.toList()
+        chunk.removeAll()
+        renderedFrom = from
+        views.forEachIndexed { k, c -> messages.add(c, k) }
+        updateContinueButtons()
+        messages.revalidate()
+        scroll.validate()
+        autoScrolling = true
+        try {
+            bar.value = oldValue + (messages.height - oldHeight)
+        } finally {
+            autoScrolling = false
+        }
+        lastScrollValue = bar.value
+        messages.repaint()
+        // Noch immer oben (kurze Runden): weiter nachladen
+        SwingUtilities.invokeLater { maybeLoadOlder() }
     }
 
     private fun welcomeView(): WelcomeView = WelcomeView(
@@ -688,30 +779,34 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 )
                 view.editing = editing?.index == index
                 userViews[index] = view
-                messages.add(view)
+                target.add(view)
             }
             Role.ASSISTANT -> {
-                val view = streamingView ?: AssistantMessageView(project, { implementPlan() }, { ReportExport.save(project, it) }).also { messages.add(it) }
-                streamingView = null
-                pendingStreamText = null
+                // Nur eine live hinzugefügte Antwort übernimmt die Stream-Ansicht (nicht beim Nachladen älterer Runden)
+                val view = (if (live) streamingView else null)
+                    ?: AssistantMessageView(project, { implementPlan() }, { ReportExport.save(project, it) }).also { target.add(it) }
+                if (live) {
+                    streamingView = null
+                    pendingStreamText = null
+                }
                 view.finish(msg)
-                if (msg.content.isNullOrBlank()) messages.remove(view) else assistantViews[index] = view
+                if (msg.content.isNullOrBlank()) view.parent?.remove(view) else assistantViews[index] = view
                 for (call in msg.toolCalls) {
                     toolCallStarts[call.id] = msg.createdAt
                     // Rückfragen stehen einzeln im Verlauf (mit Antworten), alles andere wird gruppiert
                     val questions = if (call.name == AskUserTool.NAME) presenter.args(call)?.let { runCatching { UserQuestions.parse(it) }.getOrNull() } else null
                     if (questions != null) {
-                        questionLogs[call.id] = QuestionLogView(questions).also { messages.add(it) }
+                        questionLogs[call.id] = QuestionLogView(questions).also { target.add(it) }
                         continue
                     }
                     // Sub-Agenten: eigene Ansicht, darunter eingerückt der Verlauf jedes Sub-Agenten
                     if (call.name == RunSubagentsTool.NAME) {
-                        subagentViews[call.id] = SubagentsView(project, presenter, call).also { messages.add(it) }
+                        subagentViews[call.id] = SubagentsView(project, presenter, call, collapsed = !live).also { target.add(it) }
                         continue
                     }
                     // Aufeinanderfolgende Tool-Aufrufe (auch über mehrere Antworten ohne Text) landen in einer Gruppe
-                    val group = (messages.components.lastOrNull { it.isVisible } as? ToolGroupView) ?: ToolGroupView().also { messages.add(it) }
-                    group.add(call, presenter.describe(call), presenter.icon(call))
+                    val group = (target.components.lastOrNull { it.isVisible } as? ToolGroupView) ?: ToolGroupView().also { target.add(it) }
+                    group.add(call) { presenter.describe(call) to presenter.icon(call) }
                     toolOwners[call.id] = group
                 }
             }
@@ -732,13 +827,13 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             }
             Role.NOTICE -> {
                 val compaction = msg.compaction
-                messages.add(
+                target.add(
                     if (compaction != null) CompactionView(project, msg.content.orEmpty(), compaction)
                     else NoticeView(msg.content.orEmpty(), msg.isError, index, onContinue = if (msg.continueHint) ({ send(CONTINUE_TEXT) }) else null),
                 )
             }
         }
-        messages.revalidate()
+        target.revalidate()
     }
 
     /** Graue Gesamtdauer am Ende einer Antwort: in der Fußzeile der Textantwort, sonst als eigene Zeile. */
@@ -748,8 +843,8 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         val tooltip = "Gesamtdauer der Antwort – gesendet ${SimpleDateFormat("dd.MM.yyyy HH:mm:ss").format(Date(turn.startedAt))}, " +
             "fertig ${SimpleDateFormat("HH:mm:ss").format(Date(turn.endedAt))}"
         val view = assistantViews[turn.endIndex]
-        if (view != null && view.isVisible) view.setDuration(text, tooltip) else messages.add(DurationView(text, tooltip))
-        messages.revalidate()
+        if (view != null && view.isVisible) view.setDuration(text, tooltip) else target.add(DurationView(text, tooltip))
+        target.revalidate()
     }
 
     /** Nach einem Lauf: Dauer der letzten Antwort anzeigen (sofern der Lauf eine Antwort war, keine Komprimierung o. Ä.). */
@@ -869,7 +964,10 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private fun flushStream() {
         val text = pendingStreamText ?: return
         val view = streamingView ?: return
+        val start = System.nanoTime()
         view.setMarkdown(text)
+        // Lange Antworten kosten je Aktualisierung mehr: seltener aktualisieren, damit der EDT (Scrollen) frei bleibt
+        streamTimer.initialDelay = adaptiveDelay(start, STREAM_MS)
         messages.revalidate()
         scrollToBottom()
     }
@@ -892,7 +990,11 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private fun scrollToBottom(force: Boolean = false) {
         if (force) followBottom = true
         if (!followBottom) return
+        // Viele Ereignisse kurz hintereinander (Sub-Agenten): nur einmal auslegen und scrollen
+        if (scrollPending) return
+        scrollPending = true
         SwingUtilities.invokeLater {
+            scrollPending = false
             // Inzwischen weggescrollt: Position des Nutzers nicht überschreiben
             if (!followBottom) return@invokeLater
             messages.validate()
@@ -974,6 +1076,9 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     }
 
     private companion object {
+        /** Mindestabstand der Aktualisierungen einer gestreamten Antwort. */
+        const val STREAM_MS = 70
+
         /** Text des „Weiter“-Buttons unter Hinweisen zu unterbrochenen Läufen. */
         const val CONTINUE_TEXT = "Weiter"
 
