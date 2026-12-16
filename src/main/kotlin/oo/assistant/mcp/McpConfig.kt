@@ -5,11 +5,17 @@ import com.intellij.credentialStore.Credentials
 import com.intellij.credentialStore.generateServiceName
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.components.BaseState
+import com.intellij.openapi.components.RoamingType
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.SimplePersistentStateComponent
+import com.intellij.openapi.components.State
+import com.intellij.openapi.components.Storage
+import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
-import oo.assistant.settings.AssistantSettings
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -49,13 +55,36 @@ data class McpServerConfig(
     val slug: String get() = McpNames.slug(name).ifEmpty { "server" }
 }
 
+class McpServerStoreState : BaseState() {
+    /** JSON-Liste von [McpServerConfig]. */
+    var serversJson by string("")
+}
+
+/**
+ * MCP-Server-Liste, bewusst rechnerlokal (nicht über „Backup and Sync“): URLs zeigen oft auf lokale oder nur im
+ * jeweiligen Netz erreichbare Server.
+ */
+@Service(Service.Level.APP)
+@State(name = "OOAssistantMcpServers", storages = [Storage("oo-assistant-mcp.xml", roamingType = RoamingType.DISABLED)])
+class McpServerStore : SimplePersistentStateComponent<McpServerStoreState>(McpServerStoreState()) {
+    companion object {
+        fun get(): McpServerStoreState = service<McpServerStore>().state
+
+        /** Übernimmt die Liste aus den alten (jetzt synchronisierten) App-Einstellungen, falls hier noch keine liegt. */
+        fun adoptLegacy(json: String) {
+            val state = get()
+            if (state.serversJson.isNullOrBlank()) state.serversJson = json
+        }
+    }
+}
+
 object McpSettings {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val serializer = ListSerializer(McpServerConfig.serializer())
     private val LOG = logger<McpSettings>()
 
     fun servers(): List<McpServerConfig> {
-        val raw = AssistantSettings.get().mcpServersJson.orEmpty()
+        val raw = McpServerStore.get().serversJson.orEmpty()
         if (raw.isBlank()) return emptyList()
         return try {
             json.decodeFromString(serializer, raw)
@@ -66,7 +95,7 @@ object McpSettings {
     }
 
     fun save(servers: List<McpServerConfig>) {
-        AssistantSettings.get().mcpServersJson = if (servers.isEmpty()) "" else json.encodeToString(serializer, servers)
+        McpServerStore.get().serversJson = if (servers.isEmpty()) "" else json.encodeToString(serializer, servers)
     }
 }
 

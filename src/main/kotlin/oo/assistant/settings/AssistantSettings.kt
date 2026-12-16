@@ -2,13 +2,14 @@ package oo.assistant.settings
 
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.BaseState
-import com.intellij.openapi.components.RoamingType
 import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.SettingsCategory
 import com.intellij.openapi.components.SimplePersistentStateComponent
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
 import com.intellij.util.messages.Topic
+import oo.assistant.mcp.McpServerStore
 
 /** Wie Prompt-Caching-Hinweise an LiteLLM übergeben werden. */
 enum class CacheMode(val label: String) {
@@ -53,7 +54,10 @@ class AssistantSettingsState : BaseState() {
     /** Commit-Prüfung (Checkbox „Mit OO Assistant prüfen“ im Commit-Fenster) – kostet eine Anfrage pro Commit. */
     var reviewBeforeCommit by property(false)
     var historyRetentionDays by property(90)
-    /** MCP-Server (JSON-Liste von [oo.assistant.mcp.McpServerConfig]); Header-Werte liegen im Passwortspeicher. */
+    /**
+     * Veraltet: MCP-Server liegen jetzt rechnerlokal in [oo.assistant.mcp.McpServerStore]. Bleibt nur, damit ein
+     * alter Wert beim Laden dorthin übernommen und danach aus dieser (synchronisierten) Datei entfernt wird.
+     */
     var mcpServersJson by string("")
     var chatFontSize by property(14)
     var codeFontSize by property(13)
@@ -81,9 +85,23 @@ class AssistantSettingsState : BaseState() {
     }
 }
 
+/**
+ * App-weite Einstellungen; werden über „Backup and Sync“ der IDE übertragen (Kategorie „Plugins“).
+ * Nicht synchronisiert: Zugangsdaten (Passwortspeicher) und MCP-Server ([oo.assistant.mcp.McpServerStore]).
+ */
 @Service(Service.Level.APP)
-@State(name = "OOAssistantSettings", storages = [Storage("oo-assistant.xml", roamingType = RoamingType.DISABLED)])
+@State(name = "OOAssistantSettings", storages = [Storage("oo-assistant.xml")], category = SettingsCategory.PLUGINS)
 class AssistantSettings : SimplePersistentStateComponent<AssistantSettingsState>(AssistantSettingsState()) {
+    override fun loadState(state: AssistantSettingsState) {
+        super.loadState(state)
+        // Alte MCP-Liste aus der synchronisierten Datei in den rechnerlokalen Speicher verschieben
+        val legacy = state.mcpServersJson
+        if (!legacy.isNullOrBlank()) {
+            McpServerStore.adoptLegacy(legacy)
+            state.mcpServersJson = ""
+        }
+    }
+
     companion object {
         fun get(): AssistantSettingsState = service<AssistantSettings>().state
 

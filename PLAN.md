@@ -90,8 +90,9 @@ src/main/resources/META-INF/plugin.xml, php-features.xml
     URL und Key liegen damit gemeinsam im IDE-Passwortspeicher (wie gefordert).
   - Zugriff nie auf dem EDT (PasswordSafe kann blockieren) → im Hintergrund laden und cachen.
   - Funktioniert mit jedem konfigurierten Provider (KeePass/Windows-Credential-Manager). In Phase 0 auf einem GPO-Rechner prüfen.
-- **App-Settings** (`PersistentStateComponent`, `RoamingType.DISABLED`):
+- **App-Settings** (`PersistentStateComponent`, `SettingsCategory.PLUGINS` → über „Backup and Sync“ der IDE synchronisiert):
   Standardmodell Chat, kleines Modell (Commit/Kompaktierung/Titel), Max-Iterationen, Timeouts, globale Deny-List, Sprache der Commit-Messages, Debug-Logging.
+  Nicht synchronisiert: Zugangsdaten (PasswordSafe) und die MCP-Server-Liste (`oo-assistant-mcp.xml`, `RoamingType.DISABLED`, rechnerlokal).
 - **Projekt-Settings** (`.idea/oo-assistant.xml`, teilbar): Pfad zur Regeldatei, projektspezifische Deny-Patterns, Write-Deny-Patterns (z. B. `vendor/**`).
 - **Optional „Managed Defaults“:** Firmenweite, nicht entfernbare Deny-Patterns/Modelle aus einer im Plugin gebündelten Datei → kann pro Release zentral gepflegt werden.
 - Button **„Verbindung testen“** → `GET /v1/models`, zeigt Modelle/Fehler (Proxy, Zertifikat, 401) verständlich an.
