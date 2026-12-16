@@ -15,7 +15,6 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.util.Disposer
-import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.ui.JBColor
 import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import com.intellij.ui.components.JBLabel
@@ -943,9 +942,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         }
     }
     private fun openReview() {
-        val toolWindow = ToolWindowManager.getInstance(project).getToolWindow(ChatToolWindowFactory.ID) ?: return
-        toolWindow.contentManager.findContent(ChatToolWindowFactory.REVIEW_TAB)?.let { toolWindow.contentManager.setSelectedContent(it) }
-        toolWindow.show()
+        ReviewDialog(project, null).show()
     }
 
     private fun loadModels() {
