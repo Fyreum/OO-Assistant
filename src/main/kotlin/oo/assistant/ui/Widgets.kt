@@ -114,6 +114,10 @@ class SelectorButton<T : Any>(
     private val description: (T) -> String? = { null },
     private val emptyText: String = "Keine Einträge",
     surface: Int = 0,
+    /** Icon rechtsbündig am Ende jedes Eintrags (z. B. Preisklasse eines Modells); null = keins. */
+    private val trailingIcon: (T) -> Icon? = { null },
+    /** Tooltip eines Eintrags (z. B. Preise); null = keiner. */
+    private val itemTooltip: (T) -> String? = { null },
     private val onSelect: (T) -> Unit,
 ) : FlatButton(icon = AllIcons.General.ChevronDown, surface = surface) {
 
@@ -133,15 +137,32 @@ class SelectorButton<T : Any>(
         val popup: JBPopup = if (list.isEmpty()) {
             JBPopupFactory.getInstance().createMessage(emptyText)
         } else {
+            // Icon am rechten Rand direkt im Renderer zeichnen: ein umschließendes Panel würde die Selektions-
+            // darstellung der Popup-Liste (abgerundete Markierung nur der gewählten Zeile) aushebeln
+            val renderer = object : ColoredListCellRenderer<T>() {
+                private var trailing: Icon? = null
+
+                override fun customizeCellRenderer(list: JList<out T>, value: T, index: Int, isSel: Boolean, hasFocus: Boolean) {
+                    icon = if (value == selected) AllIcons.Actions.Checked else EmptyIcon.ICON_16
+                    iconTextGap = JBUI.scale(6)
+                    append(label(value))
+                    description(value)?.let { append("   $it", SimpleTextAttributes.GRAYED_ATTRIBUTES) }
+                    trailing = trailingIcon(value)
+                    toolTipText = itemTooltip(value)
+                }
+
+                override fun getPreferredSize(): java.awt.Dimension = super.getPreferredSize().also { size ->
+                    trailing?.let { size.width += it.iconWidth + JBUI.scale(TRAILING_GAP + TRAILING_PAD) }
+                }
+
+                override fun paintComponent(g: Graphics) {
+                    super.paintComponent(g)
+                    val icon = trailing ?: return
+                    icon.paintIcon(this, g, width - insets.right - icon.iconWidth - JBUI.scale(TRAILING_PAD), (height - icon.iconHeight) / 2)
+                }
+            }
             val builder = JBPopupFactory.getInstance().createPopupChooserBuilder(list)
-                .setRenderer(object : ColoredListCellRenderer<T>() {
-                    override fun customizeCellRenderer(list: JList<out T>, value: T, index: Int, isSel: Boolean, hasFocus: Boolean) {
-                        icon = if (value == selected) AllIcons.Actions.Checked else EmptyIcon.ICON_16
-                        iconTextGap = JBUI.scale(6)
-                        append(label(value))
-                        description(value)?.let { append("   $it", SimpleTextAttributes.GRAYED_ATTRIBUTES) }
-                    }
-                })
+                .setRenderer(renderer)
                 .setItemChosenCallback { chosen ->
                     selected = chosen
                     onSelect(chosen)
@@ -161,8 +182,66 @@ class SelectorButton<T : Any>(
     }
 }
 
+/** Abstand des rechtsbündigen Icons zum Text bzw. zum rechten Rand der Zeile. */
+private const val TRAILING_GAP = 12
+private const val TRAILING_PAD = 6
+
 /** Zeigt ein Popup oberhalb der Komponente (der Chat-Eingabebereich liegt am unteren Rand). */
 fun showAbove(popup: JBPopup, anchor: JComponent) {
     val height = popup.content.preferredSize.height
     popup.show(RelativePoint(anchor, Point(0, -height - JBUI.scale(4))))
+}
+
+/**
+ * Geld-Icon (Münze mit Dollarzeichen) in der Farbe der Preisklasse eines Modells; [tier] null = Preis unbekannt (grau).
+ */
+class CostIcon(private val tier: oo.assistant.llm.CostTier?) : Icon {
+    override fun getIconWidth(): Int = JBUI.scale(16)
+    override fun getIconHeight(): Int = JBUI.scale(16)
+
+    override fun paintIcon(c: java.awt.Component?, g: Graphics, x: Int, y: Int) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            val size = iconWidth.toFloat()
+            val inset = size * 0.09f
+            val d = size - 2 * inset
+            val color = color(tier)
+            g2.color = color
+            g2.fill(java.awt.geom.Ellipse2D.Float(x + inset, y + inset, d, d))
+            // Dunklerer Rand wie bei einer Münze
+            g2.color = com.intellij.ui.ColorUtil.darker(color, 1)
+            g2.stroke = java.awt.BasicStroke(size / 16f)
+            g2.draw(java.awt.geom.Ellipse2D.Float(x + inset, y + inset, d, d))
+            g2.color = java.awt.Color.WHITE
+            g2.font = JBUI.Fonts.label().deriveFont(java.awt.Font.BOLD, size * 0.62f)
+            val fm = g2.fontMetrics
+            val text = "$"
+            val tx = x + (size - fm.stringWidth(text)) / 2f
+            val ty = y + (size - fm.height) / 2f + fm.ascent
+            g2.drawString(text, tx, ty)
+        } finally {
+            g2.dispose()
+        }
+    }
+
+    companion object {
+        private val GREEN = com.intellij.ui.JBColor(0x3E9E4C, 0x57A863)
+        private val ORANGE = com.intellij.ui.JBColor(0xE08A00, 0xD9932E)
+        private val RED = com.intellij.ui.JBColor(0xD6393F, 0xD95B5B)
+        private val GRAY = com.intellij.ui.JBColor(0x9AA0A6, 0x6F737A)
+
+        fun color(tier: oo.assistant.llm.CostTier?): java.awt.Color = when (tier) {
+            oo.assistant.llm.CostTier.LOW -> GREEN
+            oo.assistant.llm.CostTier.MEDIUM -> ORANGE
+            oo.assistant.llm.CostTier.HIGH -> RED
+            null -> GRAY
+        }
+
+        private val cache = java.util.EnumMap<oo.assistant.llm.CostTier, CostIcon>(oo.assistant.llm.CostTier::class.java)
+        private val unknown = CostIcon(null)
+
+        fun of(tier: oo.assistant.llm.CostTier?): CostIcon = if (tier == null) unknown else cache.getOrPut(tier) { CostIcon(tier) }
+    }
 }

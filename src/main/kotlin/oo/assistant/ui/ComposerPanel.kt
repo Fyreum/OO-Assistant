@@ -105,8 +105,30 @@ class ComposerPanel(
         placeholder = "Modell wählen",
         items = { models.ifEmpty { listOfNotNull(model) } },
         emptyText = "Keine Modelle geladen – LiteLLM-Verbindung in den Einstellungen prüfen.",
+        trailingIcon = { CostIcon.of(costTier(it)) },
+        itemTooltip = { costTooltip(it) },
         onSelect = { onModelChanged(it) },
     ).apply { toolTipText = "Chat-Modell (über LiteLLM)" }
+
+    private fun costTier(model: String): oo.assistant.llm.CostTier? {
+        val s = oo.assistant.settings.AssistantSettings.get()
+        return oo.assistant.llm.ModelCosts.tier(model, oo.assistant.llm.ModelCatalog.get().info(model), s.costMediumFrom.toDouble(), s.costHighFrom.toDouble())
+    }
+
+    private fun costTooltip(model: String): String {
+        val info = oo.assistant.llm.ModelCatalog.get().info(model)
+        val tier = costTier(model)
+        val input = oo.assistant.llm.ModelCosts.inputPerMillion(info)
+        val output = info?.outputCostPerToken?.takeIf { it > 0 }?.let { it * 1_000_000 }
+        val prices = listOfNotNull(input?.let { "Eingabe " + usd(it) }, output?.let { "Ausgabe " + usd(it) })
+        return when {
+            prices.isNotEmpty() -> "Preisklasse ${tier?.label ?: "unbekannt"} – " + prices.joinToString(", ") + " pro 1 Mio. Tokens"
+            tier != null -> "Preisklasse ${tier.label} (geschätzt nach Modellfamilie, LiteLLM liefert keinen Preis)"
+            else -> "Kosten unbekannt (LiteLLM liefert keinen Preis)"
+        }
+    }
+
+    private fun usd(value: Double): String = "$" + String.format(java.util.Locale.GERMANY, "%.2f", value).removeSuffix(",00")
 
     /** Vom gewählten Modell unterstützte Reasoning-Stufen („Standard“ ist immer dabei). */
     private var reasoningLevels: List<ReasoningEffort> = listOf(ReasoningEffort.DEFAULT)

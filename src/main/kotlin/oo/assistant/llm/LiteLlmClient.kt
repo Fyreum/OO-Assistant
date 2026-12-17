@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import oo.assistant.settings.AssistantSettings
@@ -45,8 +46,15 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
 
     private val timeout: Duration get() = Duration.ofSeconds(AssistantSettings.get().requestTimeoutSeconds.toLong().coerceAtLeast(10))
 
-    /** Streamt eine Chat-Completion. [onTextDelta] wird im IO-Thread aufgerufen. */
-    suspend fun streamChat(body: JsonObject, onTextDelta: (String) -> Unit = {}): CompletionResult = withContext(Dispatchers.IO) {
+    /**
+     * Streamt eine Chat-Completion. [onTextDelta] und [onReasoningDelta] (Gedankengang des Modells) werden im
+     * IO-Thread aufgerufen.
+     */
+    suspend fun streamChat(
+        body: JsonObject,
+        onReasoningDelta: (String) -> Unit = {},
+        onTextDelta: (String) -> Unit = {},
+    ): CompletionResult = withContext(Dispatchers.IO) {
         val streamingBody = JsonObject(body + mapOf(
             "stream" to JsonPrimitive(true),
             "stream_options" to buildJsonObject { put("include_usage", true) },
@@ -65,6 +73,10 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
                 }
                 readLines(response.body(), idle) { line ->
                     val delta = accumulator.acceptLine(line)
+                    accumulator.lastReasoningDelta?.let {
+                        receivedData = true
+                        onReasoningDelta(it)
+                    }
                     if (delta != null) {
                         receivedData = true
                         onTextDelta(delta)
@@ -127,6 +139,8 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
                 reasoningEfforts = info?.let(::parseReasoningEfforts).orEmpty(),
                 underlyingModel = underlying,
                 supportsVision = info?.bool("supports_vision"),
+                inputCostPerToken = info?.double("input_cost_per_token"),
+                outputCostPerToken = info?.double("output_cost_per_token"),
             )
             if (existing == null || (existing.maxInputTokens == null && parsed.maxInputTokens != null)) result[name] = parsed
         }
@@ -151,6 +165,8 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
     }
 
     private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
+
+    private fun JsonObject.double(key: String): Double? = (this[key] as? JsonPrimitive)?.doubleOrNull
 
     // ---------------------------------------------------------------- HTTP
 

@@ -429,7 +429,10 @@ class ToolCallView(
     }
 }
 
-/** Antwort des Assistenten: Markdown-Text und Code-Blöcke. Unsichtbar, solange kein Text vorhanden ist. */
+/**
+ * Antwort des Assistenten: Gedankengang (einklappbar, „Thinking“), Markdown-Text und Code-Blöcke.
+ * Unsichtbar, solange weder Text noch Gedankengang vorhanden ist.
+ */
 class AssistantMessageView(
     private val project: Project,
     private val onImplementPlan: (() -> Unit)? = null,
@@ -440,6 +443,8 @@ class AssistantMessageView(
 ) : JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))), MessageSource {
 
     private val segmentPanel = JPanel(StackLayout(JBUI.scale(ChatTheme.GAP_INNER + 2))).apply { isOpaque = false }
+    /** Gedankengang; erst bei Bedarf erzeugt. */
+    private var thinking: ThinkingView? = null
     private val footer = JPanel(HorizontalLayout(JBUI.scale(6), javax.swing.SwingConstants.CENTER)).apply { isOpaque = false; isVisible = false }
     private val segmentViews = mutableListOf<Pair<MarkdownSegments.Segment, JComponent>>()
     private var markdown: String = ""
@@ -455,10 +460,33 @@ class AssistantMessageView(
         add(footer)
     }
 
+    /** Hat einen sichtbaren Thinking-Abschnitt. */
+    val hasThinking: Boolean get() = thinking?.isVisible == true
+
+    private fun thinkingView(): ThinkingView = thinking ?: ThinkingView().also {
+        thinking = it
+        add(it, 0)
+    }
+
+    /** Stream: bisheriger Gedankengang; das Modell denkt noch nach, solange keine Antwort ([markdown]) kommt. */
+    fun setReasoning(reasoning: String) {
+        if (reasoning.isEmpty() && thinking == null) return
+        thinkingView().update(reasoning, thinking = markdown.isEmpty())
+        isVisible = true
+        revalidate()
+    }
+
+    /** Lauf beendet bzw. Nachricht fertig: Shimmer stoppen. */
+    fun stopThinking() {
+        thinking?.stop()
+    }
+
     fun setMarkdown(text: String) {
         if (text == markdown) return
         markdown = text
-        isVisible = text.isNotBlank() || footer.isVisible
+        // Sobald die Antwort beginnt, ist das Nachdenken vorbei
+        if (text.isNotEmpty()) thinking?.stop()
+        isVisible = text.isNotBlank() || footer.isVisible || hasThinking
         val segments = MarkdownSegments.split(text)
         var i = 0
         while (i < segments.size) {
@@ -511,6 +539,8 @@ class AssistantMessageView(
 
     fun finish(message: ChatMessage) {
         setMarkdown(message.content.orEmpty())
+        if (message.hasThinking) thinkingView().finish(message.reasoning, message.reasoningMs)
+        else thinking?.let { remove(it); thinking = null }
         footer.removeAll()
         if (message.mode == ChatMode.PLAN && message.toolCalls.isEmpty() && !message.content.isNullOrBlank() && onImplementPlan != null) {
             footer.add(FlatButton("Plan umsetzen", AllIcons.Actions.Execute, "Plan im Code-Modus umsetzen", surface = 0, filled = true) {
@@ -529,7 +559,7 @@ class AssistantMessageView(
         }
         durationLabel?.let { footer.add(it) }
         footer.isVisible = footer.componentCount > 0
-        isVisible = markdown.isNotBlank()
+        isVisible = markdown.isNotBlank() || hasThinking
         revalidate()
     }
 

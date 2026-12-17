@@ -149,12 +149,19 @@ data class ChatMessage(
     val compaction: Compaction? = null,
     /** Nur ASSISTANT: Thinking-Blöcke (Anthropic), werden in Tool-Schleifen unverändert zurückgeschickt. */
     val thinkingBlocks: List<ThinkingBlock> = emptyList(),
+    /** Nur ASSISTANT, nur Anzeige: lesbarer Gedankengang des Modells – wird nie an das Modell gesendet. */
+    val reasoning: String? = null,
+    /** Nur ASSISTANT: Dauer des Nachdenkens (ms); gesetzt, sobald das Modell nachgedacht hat (auch ohne Text). */
+    val reasoningMs: Long? = null,
     /** Nur NOTICE: Lauf wurde unterbrochen (Schrittlimit, abgeschnittene Antwort) – UI bietet „Weiter“ an. */
     val continueHint: Boolean = false,
     /** Nur TOOL von `run_subagents`: Verläufe der Sub-Agenten für die Anzeige – werden nie an das Modell gesendet. */
     val subagents: List<SubagentTranscript> = emptyList(),
 ) {
     val sentToModel: Boolean get() = role != Role.NOTICE
+
+    /** Anzeige eines „Thinking“-Abschnitts (Gedankengang vorhanden bzw. Modell hat nachgedacht). */
+    val hasThinking: Boolean get() = !reasoning.isNullOrBlank() || reasoningMs != null
 }
 
 /**

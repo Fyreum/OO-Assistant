@@ -78,6 +78,24 @@ object ReasoningSupport {
         return null
     }
 
+    /**
+     * Neuere Claude-Modelle (ab Opus 4.7, Generation 5, Fable, Mythos) übermitteln den Gedankengang nur auf Anfrage
+     * (`thinking.display = "summarized"`); ohne sie kommen leere Thinking-Blöcke. Ältere Modelle senden die
+     * Zusammenfassung von selbst bzw. kennen adaptives Thinking nicht – dort darf der Parameter nicht gesendet werden.
+     */
+    fun omitsThinkingByDefault(name: String?): Boolean {
+        if (name.isNullOrBlank()) return false
+        val n = name.lowercase().substringAfterLast('/')
+        if ("claude" !in n) return false
+        if ("fable" in n || "mythos" in n) return true
+        val m = CLAUDE_FAMILY.find(n) ?: return false
+        val major = m.groupValues[2].toInt()
+        val minor = m.groupValues[3].toIntOrNull() ?: 0
+        return major >= 5 || (m.groupValues[1] == "opus" && major == 4 && minor >= 7)
+    }
+
+    /** `claude-opus-4-7`, `claude-sonnet-5.5`, `claude-haiku-5` – Minor-Version nur, wenn sie kein Datum ist. */
+    private val CLAUDE_FAMILY = Regex("""(opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2})(?!\d))?""")
     private val GPT5 = Regex("""gpt-5(?:\.(\d+))?""")
     private val O_SERIES = Regex("""(^|[^a-z0-9])o[134](-mini|-pro)?([^a-z0-9]|$)""")
     /** Claude-Modelle vor 3.7 haben kein Extended Thinking. */

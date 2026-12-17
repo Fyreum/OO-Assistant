@@ -178,18 +178,33 @@ class AgentRunner(
                 )
                 host.emit(AgentEvent.StreamStarted)
                 val streamed = StringBuilder()
+                val reasoning = StringBuilder()
+                val requestStart = System.nanoTime()
+                var lastReasoningNanos = 0L
+                var firstTextNanos = 0L
                 // Gedrosselt: jedes Event kopiert den Gesamttext und landet im EDT – pro Delta wäre das O(n²)
                 var lastEmitNanos = System.nanoTime() - STREAM_EMIT_INTERVAL_NANOS
                 var emittedLength = 0
+                fun emitThrottled() {
+                    val now = System.nanoTime()
+                    if (now - lastEmitNanos >= STREAM_EMIT_INTERVAL_NANOS) {
+                        lastEmitNanos = now
+                        emittedLength = streamed.length + reasoning.length
+                        host.emit(AgentEvent.StreamDelta(streamed.toString(), reasoning.toString()))
+                    }
+                }
                 val result = try {
-                    client.streamChat(built.body) { delta ->
+                    client.streamChat(
+                        thinkingDisplay(built.body, info?.underlyingModel ?: model, reasoningEffort),
+                        onReasoningDelta = { delta ->
+                            reasoning.append(delta)
+                            lastReasoningNanos = System.nanoTime()
+                            emitThrottled()
+                        },
+                    ) { delta ->
+                        if (firstTextNanos == 0L) firstTextNanos = System.nanoTime()
                         streamed.append(delta)
-                        val now = System.nanoTime()
-                        if (now - lastEmitNanos >= STREAM_EMIT_INTERVAL_NANOS) {
-                            lastEmitNanos = now
-                            emittedLength = streamed.length
-                            host.emit(AgentEvent.StreamDelta(streamed.toString()))
-                        }
+                        emitThrottled()
                     }
                 } catch (e: LlmException) {
                     // Reaktiv (wie Codex/Claude Code): Kontext übergelaufen → einmal komprimieren und erneut senden
@@ -200,9 +215,16 @@ class AgentRunner(
                     iteration--
                     continue
                 }
+                // Dauer des Nachdenkens: bis zum letzten Gedanken-Delta, ohne Text bis zum Beginn der Antwort bzw. Ende
+                val reasoningMs = if (result.thought) {
+                    val end = lastReasoningNanos.takeIf { it > 0 } ?: firstTextNanos.takeIf { it > 0 } ?: System.nanoTime()
+                    (end - requestStart) / 1_000_000
+                } else {
+                    null
+                }
                 overflowRetried = false
                 // Endstand nachreichen, falls das letzte Delta in die Drosselung fiel
-                if (streamed.length != emittedLength) host.emit(AgentEvent.StreamDelta(streamed.toString()))
+                if (streamed.length + reasoning.length != emittedLength) host.emit(AgentEvent.StreamDelta(streamed.toString(), reasoning.toString()))
                 previousBreakpoint = built.lastMessageIndex
                 // Am Ausgabelimit abgeschnittene Tool-Calls: nicht ausführen und durch "{}" ersetzen,
                 // damit der Verlauf beim nächsten Request gültiges JSON enthält
@@ -217,6 +239,8 @@ class AgentRunner(
                 val assistant = ChatMessage(
                     Role.ASSISTANT, content = result.content, toolCalls = toolCalls, runId = runId, mode = mode,
                     thinkingBlocks = result.thinkingBlocks,
+                    reasoning = result.reasoning.takeIf { it.isNotBlank() },
+                    reasoningMs = reasoningMs,
                 )
                 pendingCalls = toolCalls
                 host.append(assistant)
@@ -270,6 +294,19 @@ class AgentRunner(
                 host.persist()
             }
         }
+    }
+
+    /**
+     * Fordert bei Claude-Modellen, die den Gedankengang sonst weglassen, dessen Zusammenfassung an
+     * (Einstellung „Anthropic: Gedankengang anfordern“). Ohne Reasoning-Stufe bzw. mit „Aus“ bleibt die Anfrage unverändert.
+     */
+    private fun thinkingDisplay(body: JsonObject, modelName: String, reasoningEffort: String?): JsonObject {
+        if (!settings.requestThinkingSummary || reasoningEffort == "none" || "thinking" in body) return body
+        if (!ReasoningSupport.omitsThinkingByDefault(modelName) && !ReasoningSupport.omitsThinkingByDefault(model)) return body
+        return JsonObject(body + ("thinking" to kotlinx.serialization.json.buildJsonObject {
+            put("type", kotlinx.serialization.json.JsonPrimitive("adaptive"))
+            put("display", kotlinx.serialization.json.JsonPrimitive("summarized"))
+        }))
     }
 
     private fun answerPending(calls: List<ToolCall>, runId: Int, text: String) {

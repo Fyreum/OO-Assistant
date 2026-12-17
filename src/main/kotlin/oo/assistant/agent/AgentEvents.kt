@@ -12,7 +12,8 @@ sealed interface AgentEvent {
     data class ConversationChanged(val conversationId: String) : AgentEvent
     data class MessageAdded(val message: ChatMessage, val index: Int) : AgentEvent
     data object StreamStarted : AgentEvent
-    data class StreamDelta(val fullText: String) : AgentEvent
+    /** Bisheriger Stand der gestreamten Antwort: Text und Gedankengang ([reasoning], leer = keiner). */
+    data class StreamDelta(val fullText: String, val reasoning: String = "") : AgentEvent
     data class ToolStarted(val call: ToolCall, val description: String) : AgentEvent
     data class ToolFinished(val call: ToolCall, val result: ToolResult) : AgentEvent
     data class RunStateChanged(val running: Boolean) : AgentEvent

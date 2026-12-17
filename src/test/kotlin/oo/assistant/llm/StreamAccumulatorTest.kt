@@ -132,4 +132,42 @@ class StreamAccumulatorTest {
             r.thinkingBlocks,
         )
     }
+
+    @Test
+    fun `collects reasoning once although LiteLLM sends it twice`() {
+        val acc = StreamAccumulator()
+        val reasoningDeltas = mutableListOf<String>()
+        listOf(
+            """data: {"choices":[{"delta":{"reasoning_content":"Erst ","thinking_blocks":[{"type":"thinking","thinking":"Erst "}]}}]}""",
+            ": keep-alive",
+            """data: {"choices":[{"delta":{"reasoning_content":"lesen.","thinking_blocks":[{"type":"thinking","thinking":"lesen."}]}}]}""",
+            """data: {"choices":[{"delta":{"thinking_blocks":[{"type":"thinking","thinking":"","signature":"sig"}]}}]}""",
+            """data: {"choices":[{"delta":{"content":"Fertig"}}]}""",
+        ).forEach { line ->
+            acc.acceptLine(line)
+            acc.lastReasoningDelta?.let { reasoningDeltas += it }
+        }
+        assertEquals(listOf("Erst ", "lesen."), reasoningDeltas)
+        val r = acc.result()
+        assertEquals("Erst lesen.", r.reasoning)
+        assertEquals("Erst lesen.", r.thinkingBlocks.single().thinking)
+        assertEquals("Fertig", r.content)
+        assertTrue(r.thought)
+    }
+
+    @Test
+    fun `thinking blocks without reasoning_content and empty thinking still count as thought`() {
+        val acc = StreamAccumulator()
+        acc.acceptLine("""data: {"choices":[{"delta":{"thinking_blocks":[{"type":"thinking","thinking":"Plan"}]}}]}""")
+        assertEquals("Plan", acc.lastReasoningDelta)
+        acc.acceptLine("""data: {"choices":[{"delta":{"thinking_blocks":[{"type":"thinking","signature":"s"}]}}]}""")
+        assertEquals("Plan", acc.result().reasoning)
+
+        val omitted = StreamAccumulator()
+        omitted.acceptLine("""data: {"choices":[{"delta":{"thinking_blocks":[{"type":"thinking","thinking":"","signature":"s"}]}}]}""")
+        omitted.acceptLine("""data: {"choices":[{"delta":{"content":"Hallo"}}]}""")
+        val r = omitted.result()
+        assertEquals("", r.reasoning)
+        assertTrue(r.thought)
+    }
 }

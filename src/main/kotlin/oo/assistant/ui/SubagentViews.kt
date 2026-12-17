@@ -89,6 +89,7 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
 
     private var streaming: AssistantMessageView? = null
     private var pendingText: String? = null
+    private var pendingReasoning: String = ""
     private val owners = HashMap<String, ToolGroupView>()
 
     /** Ansichten erzeugt; vorher landen alle Änderungen in [deferred]. */
@@ -121,28 +122,33 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
 
     fun streamStarted() = whenBuilt {
         // Wiederholte Anfrage (z. B. nach Komprimierung): leere Ansicht des Fehlversuchs entfernen
-        streaming?.let { if (pendingText.isNullOrBlank()) remove(it) }
+        streaming?.let { if (!hasPending()) remove(it) }
         pendingText = null
+        pendingReasoning = ""
         streaming = AssistantMessageView(project, compact = true).also { add(it) }
         changed()
     }
 
-    fun streamDelta(text: String) {
+    fun streamDelta(text: String, reasoning: String = "") {
         if (!built) {
             // Nur den neuesten Stand merken (jedes Delta enthält den ganzen bisherigen Text)
-            (deferred.lastOrNull() as? DeltaOp)?.let { it.text = text } ?: deferred.add(DeltaOp(text))
+            (deferred.lastOrNull() as? DeltaOp)?.let { it.text = text; it.reasoning = reasoning } ?: deferred.add(DeltaOp(text, reasoning))
             return
         }
         pendingText = text
+        pendingReasoning = reasoning
         // Eingeklappt: erst beim Aufklappen (bzw. mit der fertigen Nachricht) rendern
         if (isShowing && !flushTimer.isRunning) flushTimer.start()
     }
 
-    private inner class DeltaOp(var text: String) : () -> Unit {
+    private inner class DeltaOp(var text: String, var reasoning: String) : () -> Unit {
         override fun invoke() {
             pendingText = text
+            pendingReasoning = reasoning
         }
     }
+
+    private fun hasPending(): Boolean = !pendingText.isNullOrBlank() || pendingReasoning.isNotBlank()
 
     /** Zurückgehaltenen Stream-Text anzeigen (nach dem Aufklappen). */
     fun flush() {
@@ -151,6 +157,7 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
         val view = streaming ?: return
         val start = System.nanoTime()
         view.setMarkdown(text)
+        view.setReasoning(pendingReasoning)
         flushTimer.initialDelay = adaptiveDelay(start, FLUSH_MS)
         changed()
     }
@@ -173,8 +180,9 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
                 val view = streaming ?: AssistantMessageView(project, compact = true).also { add(it) }
                 streaming = null
                 pendingText = null
+                pendingReasoning = ""
                 view.finish(msg)
-                if (msg.content.isNullOrBlank()) remove(view)
+                if (msg.content.isNullOrBlank() && !msg.hasThinking) remove(view)
                 for (call in msg.toolCalls) {
                     // Aufeinanderfolgende Tool-Aufrufe (auch über mehrere Antworten ohne Text) landen in einer Karte
                     val group = (components.lastOrNull { it.isVisible } as? ToolGroupView) ?: ToolGroupView().also { add(it) }
@@ -200,8 +208,9 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
 
     fun stopRunning() = whenBuilt {
         flushTimer.stop()
-        streaming?.let { if (pendingText.isNullOrBlank()) remove(it) else flush() }
+        streaming?.let { if (!hasPending()) remove(it) else { flush(); it.stopThinking() } }
         streaming = null
+        components.filterIsInstance<AssistantMessageView>().forEach { it.stopThinking() }
         components.filterIsInstance<ToolGroupView>().forEach { it.stopRunning() }
         changed()
     }
@@ -444,7 +453,7 @@ class SubagentsView(
         val transcript = run(index).transcript
         when (event) {
             AgentEvent.StreamStarted -> transcript.streamStarted()
-            is AgentEvent.StreamDelta -> transcript.streamDelta(event.fullText)
+            is AgentEvent.StreamDelta -> transcript.streamDelta(event.fullText, event.reasoning)
             is AgentEvent.MessageAdded -> transcript.add(event.message, live = true)
             is AgentEvent.ToolFinished -> transcript.setToolResult(event.call.id, event.result)
             else -> {}

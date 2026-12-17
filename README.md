@@ -53,6 +53,15 @@ Der vollständige Entwurf steht in [PLAN.md](PLAN.md).
   Angeboten werden nur Stufen, die das Modell unterstützt – aus der LiteLLM-Modellinfo (`supports_reasoning`,
   `supports_<stufe>_reasoning_effort`) bzw. bekannten Modellfamilien (GPT-5.x, o-Serie, Claude ≥ 3.7, Gemini ≥ 2.5).
   Gesendet wird `reasoning_effort`; bei Claude werden Thinking-Blöcke in Tool-Schleifen korrekt zurückgegeben.
+- **Thinking:** Den Gedankengang des Modells (`reasoning_content` bzw. Claude-Thinking-Blöcke) zeigt der Chat als
+  einklappbaren Abschnitt „Thinking“ über der Antwort – während das Modell nachdenkt mit Shimmer-Animation, danach mit
+  Dauer. Claude ab Opus 4.7 bzw. Generation 5 sendet den Text nur auf Anfrage: dafür wird `thinking.display =
+  "summarized"` mitgeschickt (Einstellung „Anthropic: Gedankengang (Thinking) anfordern“, Standard an). Der
+  Gedankengang wird nur angezeigt, nie erneut an das Modell gesendet.
+- **Modellkosten:** In der Modellauswahl steht rechts bei jedem Modell ein Geld-Icon – grün, orange oder rot je nach
+  Preis pro 1 Mio. Ausgabe-Tokens laut LiteLLM (`output_cost_per_token`; ohne Preisangabe nach Modellfamilie, grau =
+  unbekannt). Schwellwerte unter *Einstellungen › Modellkosten* (Standard: orange ab 8 $, rot ab 18 $ – Haiku grün,
+  Sonnet orange, Opus rot). Der Tooltip zeigt die Preise.
 - **Anhänge:** Dateien/Ordner/Auswahl per `@`, Drag & Drop, Kontextmenü „Zum Chat hinzufügen“
   (`Strg+Alt+Shift+A`). Geänderte Anhänge werden beim nächsten Senden automatisch neu eingelesen.
   Im Plus-Menü zusätzlich „Lokale Änderungen“ (nicht committeter Diff) und optionale Projektregeln; im Text

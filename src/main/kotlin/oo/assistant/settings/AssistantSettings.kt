@@ -59,6 +59,14 @@ class AssistantSettingsState : BaseState() {
      * alter Wert beim Laden dorthin übernommen und danach aus dieser (synchronisierten) Datei entfernt wird.
      */
     var mcpServersJson by string("")
+    /** Preisklassen der Modellauswahl (USD pro 1 Mio. Ausgabe-Tokens): orange ab … , rot ab … */
+    var costMediumFrom by property(oo.assistant.llm.ModelCosts.DEFAULT_MEDIUM_FROM.toFloat())
+    var costHighFrom by property(oo.assistant.llm.ModelCosts.DEFAULT_HIGH_FROM.toFloat())
+    /**
+     * Anthropic (ab Opus 4.7 / Generation 5): Zusammenfassung des Gedankengangs anfordern
+     * (`thinking.display = "summarized"`), sonst liefern diese Modelle leere Thinking-Blöcke.
+     */
+    var requestThinkingSummary by property(true)
     var chatFontSize by property(14)
     var codeFontSize by property(13)
 

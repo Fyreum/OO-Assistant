@@ -173,6 +173,8 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
 
     private var streamingView: AssistantMessageView? = null
     private var pendingStreamText: String? = null
+    /** Gedankengang der laufenden Antwort (leer = keiner). */
+    private var pendingReasoning: String = ""
     private val toolOwners = HashMap<String, ToolGroupView>()
     /** `run_subagents`-Aufrufe (Call-ID → Ansicht mit den Verläufen der Sub-Agenten). */
     private val subagentViews = HashMap<String, SubagentsView>()
@@ -788,9 +790,11 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 if (live) {
                     streamingView = null
                     pendingStreamText = null
+                    pendingReasoning = ""
                 }
                 view.finish(msg)
-                if (msg.content.isNullOrBlank()) view.parent?.remove(view) else assistantViews[index] = view
+                if (!msg.content.isNullOrBlank()) assistantViews[index] = view
+                else if (!msg.hasThinking) view.parent?.remove(view)
                 for (call in msg.toolCalls) {
                     toolCallStarts[call.id] = msg.createdAt
                     // Rückfragen stehen einzeln im Verlauf (mit Antworten), alles andere wird gruppiert
@@ -865,11 +869,15 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         }
     }
 
+    /** Die laufende Stream-Ansicht zeigt schon etwas (Text oder Gedankengang). */
+    private fun hasPendingStream(): Boolean = !pendingStreamText.isNullOrBlank() || pendingReasoning.isNotBlank()
+
     private fun toolGroups(): List<ToolGroupView> = messages.components.filterIsInstance<ToolGroupView>()
 
     /** Lauf beendet: offene Tool-Aufrufe und Rückfragen nicht mehr als laufend anzeigen. */
     private fun stopRunningViews() {
         toolGroups().forEach { it.stopRunning() }
+        messages.components.filterIsInstance<AssistantMessageView>().forEach { it.stopThinking() }
         subagentViews.values.forEach { it.stopRunning() }
         questionLogs.values.forEach { it.stopRunning() }
     }
@@ -896,8 +904,9 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             }
             AgentEvent.StreamStarted -> {
                 // Wiederholte Anfrage (z. B. nach Komprimierung): leere Ansicht des Fehlversuchs entfernen
-                streamingView?.let { if (pendingStreamText.isNullOrBlank()) messages.remove(it) }
+                streamingView?.let { if (!hasPendingStream()) messages.remove(it) }
                 pendingStreamText = null
+                pendingReasoning = ""
                 val view = AssistantMessageView(project, { implementPlan() }, { ReportExport.save(project, it) })
                 streamingView = view
                 messages.add(view)
@@ -906,6 +915,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             }
             is AgentEvent.StreamDelta -> {
                 pendingStreamText = event.fullText
+                pendingReasoning = event.reasoning
                 if (!streamTimer.isRunning) streamTimer.start()
             }
             is AgentEvent.ToolStarted -> {}
@@ -931,7 +941,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 composer.setRunning(event.running)
                 if (!event.running) {
                     flushStream()
-                    streamingView?.let { if (pendingStreamText.isNullOrBlank()) messages.remove(it) }
+                    streamingView?.let { if (!hasPendingStream()) messages.remove(it) else it.stopThinking() }
                     streamingView = null
                     stopRunningViews()
                     showLastDuration()
@@ -966,6 +976,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         val view = streamingView ?: return
         val start = System.nanoTime()
         view.setMarkdown(text)
+        view.setReasoning(pendingReasoning)
         // Lange Antworten kosten je Aktualisierung mehr: seltener aktualisieren, damit der EDT (Scrollen) frei bleibt
         streamTimer.initialDelay = adaptiveDelay(start, STREAM_MS)
         messages.revalidate()

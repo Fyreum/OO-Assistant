@@ -15,6 +15,7 @@ import com.intellij.ui.dsl.builder.bindIntValue
 import com.intellij.ui.dsl.builder.bindItem
 import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
+import com.intellij.ui.dsl.builder.bindValue
 import com.intellij.ui.dsl.builder.columns
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.ui.dsl.builder.rows
@@ -79,6 +80,36 @@ class AssistantConfigurable : BoundConfigurable("OO Assistant") {
                     comboBox(CacheMode.entries).bindItem({ s.cacheMode }, { s.cacheMode = it ?: CacheMode.AUTO })
                 }
                 row { checkBox("Anthropic: 1h-Cache für System-Prompt und Tools").bindSelected(s::anthropicLongCacheTtl) }
+                row {
+                    checkBox("Anthropic: Gedankengang (Thinking) anfordern").bindSelected(s::requestThinkingSummary)
+                        .comment("Claude ab Opus 4.7 bzw. Generation 5 sendet den Gedankengang nur auf Anfrage " +
+                            "(<code>thinking.display = summarized</code>). Ausschalten, falls der Proxy den Parameter ablehnt.")
+                }
+            }
+            group("Modellkosten") {
+                row {
+                    comment("Das Geld-Icon in der Modellauswahl zeigt die Preisklasse – gemessen am Preis pro 1 Mio. " +
+                        "Ausgabe-Tokens laut LiteLLM (ohne Preisangabe nach Modellfamilie). Vorgabe: Haiku grün, Sonnet orange, Opus rot.")
+                }
+                lateinit var mediumSpinner: javax.swing.JSpinner
+                lateinit var highSpinner: javax.swing.JSpinner
+                row("Orange ab (USD / 1 Mio.):") {
+                    mediumSpinner = spinner(0.0..10_000.0, 0.5)
+                        .bindValue({ s.costMediumFrom.toDouble() }, { s.costMediumFrom = it.toFloat() }).component
+                }
+                row("Rot ab (USD / 1 Mio.):") {
+                    highSpinner = spinner(0.0..10_000.0, 0.5)
+                        .bindValue({ s.costHighFrom.toDouble() }, { s.costHighFrom = it.toFloat() })
+                        .validationOnApply {
+                            if ((it.value as Number).toDouble() < (mediumSpinner.value as Number).toDouble()) error("Muss mindestens so hoch sein wie die Schwelle für Orange.") else null
+                        }.component
+                }
+                row {
+                    button("Vorgaben wiederherstellen") {
+                        mediumSpinner.value = oo.assistant.llm.ModelCosts.DEFAULT_MEDIUM_FROM
+                        highSpinner.value = oo.assistant.llm.ModelCosts.DEFAULT_HIGH_FROM
+                    }
+                }
             }
             group("Darstellung") {
                 row("Schriftgröße Chat:") { spinner(9..32).bindIntValue(s::chatFontSize) }

@@ -43,7 +43,12 @@ data class CompletionResult(
     val finishReason: String?,
     val usage: Usage?,
     val thinkingBlocks: List<ThinkingBlock> = emptyList(),
-)
+    /** Lesbarer Gedankengang (`reasoning_content` bzw. Text der Thinking-Blöcke) – nur für die Anzeige. */
+    val reasoning: String = "",
+) {
+    /** Das Modell hat nachgedacht (auch wenn der Provider den Text nicht übermittelt). */
+    val thought: Boolean get() = reasoning.isNotBlank() || thinkingBlocks.isNotEmpty()
+}
 
 data class ModelInfo(
     val name: String,
@@ -59,6 +64,9 @@ data class ModelInfo(
     val underlyingModel: String? = null,
     /** `supports_vision` (Bilder in Nachrichten); null = unbekannt. */
     val supportsVision: Boolean? = null,
+    /** Preise laut LiteLLM-Kostentabelle (USD pro Token); null = unbekannt. */
+    val inputCostPerToken: Double? = null,
+    val outputCostPerToken: Double? = null,
 )
 
 class LlmException(message: String, val statusCode: Int? = null, cause: Throwable? = null) : RuntimeException(message, cause)

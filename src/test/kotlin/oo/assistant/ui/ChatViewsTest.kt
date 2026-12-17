@@ -40,6 +40,34 @@ class ChatViewsTest : BasePlatformTestCase() {
         assertEquals(0, scroll.viewport.viewPosition.y)
     }
 
+    /** Gedankengang: während des Streams mit Shimmer, danach ruhig, aufklappbar; Antwort ohne Text bleibt sichtbar. */
+    fun testThinkingSectionInAssistantMessage() {
+        val view = AssistantMessageView(project)
+        assertFalse(view.isVisible)
+        view.setReasoning("Erst die Datei lesen")
+        assertTrue(view.isVisible)
+        val thinking = UIUtil.findComponentOfType(view, ThinkingView::class.java)!!
+        assertTrue(thinking.isThinking)
+        view.setMarkdown("Antwort")
+        assertFalse(thinking.isThinking)
+
+        val toolOnly = oo.assistant.chat.ChatMessage(
+            oo.assistant.chat.Role.ASSISTANT, content = "", reasoning = "Plan", reasoningMs = 2_500,
+        )
+        val other = AssistantMessageView(project)
+        other.finish(toolOnly)
+        assertTrue(other.isVisible)
+        assertTrue(other.hasThinking)
+        val section = UIUtil.findComponentOfType(other, ThinkingView::class.java)!!
+        section.toggle()
+        assertNotNull(UIUtil.findComponentOfType(section, WrappingHtmlPane::class.java))
+
+        val plain = AssistantMessageView(project)
+        plain.finish(oo.assistant.chat.ChatMessage(oo.assistant.chat.Role.ASSISTANT, content = "Nur Text"))
+        assertFalse(plain.hasThinking)
+        assertNull(UIUtil.findComponentOfType(plain, ThinkingView::class.java))
+    }
+
     fun testHtmlUsesSharedStyleSheet() {
         val a = WrappingHtmlPane().apply { setHtml(MarkdownHtml.toHtml("# Titel")) }
         val b = WrappingHtmlPane().apply { setHtml(MarkdownHtml.toHtml("Text")) }

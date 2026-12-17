@@ -23,6 +23,11 @@ class StreamAccumulator {
     private var finishReason: String? = null
     private var usage: Usage? = null
     private val thinking = mutableListOf<PartialThinking>()
+    /** Lesbarer Gedankengang über alle Chunks (für die Anzeige). */
+    private val reasoning = StringBuilder()
+    /** Gedankengang-Text des zuletzt verarbeiteten Chunks (null = keiner). */
+    var lastReasoningDelta: String? = null
+        private set
     var done: Boolean = false
         private set
 
@@ -42,6 +47,7 @@ class StreamAccumulator {
      * @return neuer Text-Delta (für Live-Anzeige) oder null.
      */
     fun acceptLine(line: String): String? {
+        lastReasoningDelta = null
         if (!line.startsWith("data:")) return null
         val data = line.removePrefix("data:").trim()
         if (data.isEmpty()) return null
@@ -58,6 +64,7 @@ class StreamAccumulator {
     }
 
     fun acceptChunk(obj: JsonObject): String? {
+        lastReasoningDelta = null
         (obj["error"] as? JsonObject)?.let { err ->
             throw LlmException("Fehler im Stream: " + (err.str("message") ?: err.toString()))
         }
@@ -85,7 +92,17 @@ class StreamAccumulator {
                 fn.str("arguments")?.let { partial.arguments.append(it) }
             }
         }
-        (delta["thinking_blocks"] as? JsonArray)?.forEach { acceptThinking(it as? JsonObject ?: return@forEach) }
+        val blocks = delta["thinking_blocks"] as? JsonArray
+        blocks?.forEach { acceptThinking(it as? JsonObject ?: return@forEach) }
+        // LiteLLM liefert den Gedankengang als `reasoning_content` (alle Provider) und bei Anthropic zusätzlich in den
+        // Thinking-Blöcken – je Chunk nur eine Quelle verwenden, sonst stünde der Text doppelt da
+        val reasoningText = (delta.str("reasoning_content") ?: delta.str("reasoning"))?.takeIf { it.isNotEmpty() }
+            ?: blocks?.mapNotNull { (it as? JsonObject)?.takeIf { b -> b.str("type") != "redacted_thinking" }?.str("thinking") }
+                ?.joinToString("")?.takeIf { it.isNotEmpty() }
+        if (reasoningText != null) {
+            reasoning.append(reasoningText)
+            lastReasoningDelta = reasoningText
+        }
         val text = delta.str("content")
         if (!text.isNullOrEmpty()) {
             content.append(text)
@@ -145,6 +162,7 @@ class StreamAccumulator {
                 else -> null
             }
         },
+        reasoning = reasoning.toString(),
     )
 
     companion object {
