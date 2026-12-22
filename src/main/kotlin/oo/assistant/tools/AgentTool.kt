@@ -99,11 +99,13 @@ class ToolContext(
     val changeLabel: String? = null,
     /** Wird vor jeder angemeldeten Änderung aufgerufen: relativer Pfad, Inhalt davor (`null` = neue Datei). */
     val onWrite: ((String, String?) -> Unit)? = null,
+    /** Wie [confirm], mit beliebig langen Details, die der Nutzer vollständig einsehen kann. */
+    val confirmDetails: suspend (message: String, details: String) -> Boolean = { message, details -> confirm("$message\n\n$details") },
 )
 
 /**
  * Pfad zum Schreiben auflösen: Sandbox (Sperrlisten, Projekt-Root, Symlinks) und danach der Schreibbereich – geprüft
- * wird der aufgelöste relative Pfad, `../` oder Symlinks führen also nicht hinaus.
+ * wird das tatsächliche Ziel, `../`, Symlinks, Junctions oder 8.3-Kurznamen führen also nicht hinaus.
  */
 fun ToolContext.resolveForWrite(input: String): java.nio.file.Path {
     val path = sandbox.resolveForWrite(input)
@@ -114,7 +116,8 @@ fun ToolContext.resolveForWrite(input: String): java.nio.file.Path {
 /** Wirft [oo.assistant.sandbox.AccessDeniedException], wenn [relPath] außerhalb des Schreibbereichs liegt. */
 fun ToolContext.checkWriteScope(relPath: String) {
     val scope = writeScope ?: return
-    if (!scope.allows(relPath)) {
+    val policy = sandbox.policy()
+    if (!scope.allows(policy.realRelative(policy.root.resolve(relPath)))) {
         throw oo.assistant.sandbox.AccessDeniedException(
             "'$relPath' liegt außerhalb deines Schreibbereichs (${scope.describe()}). Ändere die Datei nicht und baue keine " +
                 "Umgehung (keine Kopien, Adapter oder Kompatibilitätsschichten). Ist die Änderung nötig, führe sie in deinem " +
@@ -149,6 +152,12 @@ class ReadCache {
     @Synchronized
     fun remember(key: String, stamp: Long, callNumber: Int) {
         entries[key] = Entry(stamp, callNumber)
+    }
+
+    /** Einträge verwerfen, deren Ergebnis nicht im Verlauf steht (abgebrochene Aufrufe). */
+    @Synchronized
+    fun forget(callNumber: Int) {
+        entries.values.removeIf { it.callNumber == callNumber }
     }
 
     @Synchronized

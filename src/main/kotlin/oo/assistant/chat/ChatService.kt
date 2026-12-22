@@ -10,15 +10,13 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import oo.assistant.agent.AgentEvent
 import oo.assistant.agent.AgentRunner
 import oo.assistant.agent.ContextManager
@@ -28,9 +26,11 @@ import oo.assistant.agent.RuleInjection
 import oo.assistant.agent.RulesLoader
 import oo.assistant.agent.RunHost
 import oo.assistant.llm.LiteLlmClient
+import oo.assistant.llm.LlmException
 import oo.assistant.llm.ModelCatalog
 import oo.assistant.llm.ReasoningEffort
 import oo.assistant.llm.Usage
+import oo.assistant.llm.UtilityRequest
 import oo.assistant.settings.AssistantSettings
 import oo.assistant.tools.ReadCache
 import oo.assistant.tools.ToolRegistry
@@ -42,7 +42,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * Verwaltet Chats eines Projekts, startet Agentenläufe und verteilt Ereignisse an die UI.
  */
 @Service(Service.Level.PROJECT)
-class ChatService(private val project: Project, private val scope: CoroutineScope) : RunHost {
+class ChatService(private val project: Project, private val scope: CoroutineScope) {
 
     private val store = HistoryStore(project)
     private val listeners = CopyOnWriteArrayList<(AgentEvent) -> Unit>()
@@ -55,7 +55,11 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
     @Volatile
     private var job: Job? = null
 
-    val isRunning: Boolean get() = job?.isActive == true
+    /**
+     * Läuft noch etwas? Auch nach [stop], bis der Lauf wirklich beendet ist: Ein Tool kann noch schreiben, der Lauf
+     * speichert noch – bis dahin darf weder ein neuer Lauf starten noch der Chat gewechselt werden.
+     */
+    val isRunning: Boolean get() = job?.isCompleted == false
 
     init {
         scope.launch(Dispatchers.IO) {
@@ -129,7 +133,7 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
             )
         }
         current = fork
-        persist()
+        persist(fork)
         emit(AgentEvent.ConversationChanged(fork.id))
         return true
     }
@@ -228,8 +232,8 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
         }
         if (replaceFrom != null && !truncateFrom(conv, replaceFrom)) return false
         conv.model = model
-        job = scope.launch {
-            emit(AgentEvent.RunStateChanged(true))
+        val host = ConversationHost(conv)
+        startRun {
             try {
                 if (conv.frozenContext == null) freezeContext(conv)
                 val previous = synchronized(conv) { conv.messages.flatMap { it.attachments } }
@@ -238,22 +242,32 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
                     project, mode, prompt ?: text, attachments, editor, previous,
                     rules = scopedRules, injectedRules = RuleInjection.injectedNames(conv),
                 )
-                composed.warnings.forEach { append(ChatMessage(Role.NOTICE, content = it, isError = true)) }
-                append(ChatMessage(Role.USER, content = composed.content, display = text, attachments = composed.attachments, mode = mode))
-                persist()
-                AgentRunner(project, conv, mode, model, readCaches.getOrPut(conv.id) { ReadCache() }, this@ChatService).run()
+                composed.warnings.forEach { host.append(ChatMessage(Role.NOTICE, content = it, isError = true)) }
+                host.append(ChatMessage(Role.USER, content = composed.content, display = text, attachments = composed.attachments, mode = mode))
+                host.persist()
+                AgentRunner(project, conv, mode, model, readCaches.getOrPut(conv.id) { ReadCache() }, host).run()
                 if (!conv.titleGenerated) generateTitle(conv)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 LOG.warn("Senden fehlgeschlagen", e)
-                append(ChatMessage(Role.NOTICE, content = "Fehler: ${e.message}", isError = true))
+                host.append(ChatMessage(Role.NOTICE, content = "Fehler: ${e.message}", isError = true))
             } finally {
-                persist()
-                emit(AgentEvent.RunStateChanged(false))
+                host.persist()
             }
         }
         return true
+    }
+
+    /** Startet einen Lauf; [AgentEvent.RunStateChanged] `false` folgt erst, wenn er ganz beendet ist (siehe [isRunning]). */
+    private fun startRun(block: suspend () -> Unit) {
+        val run = scope.launch(start = CoroutineStart.LAZY) {
+            emit(AgentEvent.RunStateChanged(true))
+            block()
+        }
+        job = run
+        run.invokeOnCompletion { emit(AgentEvent.RunStateChanged(false)) }
+        run.start()
     }
 
     fun stop() {
@@ -339,7 +353,7 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
                 setMode(ChatMode.ASK)
                 append(ChatMessage(Role.USER, content = composed.content, display = display, attachments = composed.attachments, mode = ChatMode.ASK))
                 append(ChatMessage(Role.ASSISTANT, content = answer))
-                persist()
+                persist(conv)
                 emit(AgentEvent.ConversationChanged(conv.id))
             }
         }
@@ -413,21 +427,20 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
             append(ChatMessage(Role.NOTICE, content = "Kein Modell gewählt.", isError = true))
             return
         }
-        job = scope.launch {
-            emit(AgentEvent.RunStateChanged(true))
+        val host = ConversationHost(conv)
+        startRun {
             try {
                 val client = withContext(Dispatchers.IO) { LiteLlmClient.fromSettings() }
                 val overhead = ContextManager.overheadTokens(conv.frozenContext, ToolRegistry.definitions(ToolRegistry.tools(project)))
-                val done = ContextManager.runCompaction(conv, this@ChatService, client, model, overhead, manual = true, instructions = instructions)
+                val done = ContextManager.runCompaction(conv, host, client, model, overhead, manual = true, instructions = instructions)
                 if (done != null) readCaches[conv.id]?.clear()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 LOG.warn("Komprimierung fehlgeschlagen", e)
-                append(ChatMessage(Role.NOTICE, content = "Fehler: ${e.message}", isError = true))
+                host.append(ChatMessage(Role.NOTICE, content = "Fehler: ${e.message}", isError = true))
             } finally {
-                persist()
-                emit(AgentEvent.RunStateChanged(false))
+                host.persist()
             }
         }
     }
@@ -443,10 +456,11 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
     fun reloadRules() {
         // Kontext eines laufenden Agenten nicht austauschen
         if (isRunning) return
+        val conv = current
         scope.launch {
-            freezeContext(current)
-            persist()
-            append(ChatMessage(Role.NOTICE, content = "Projektregeln neu geladen."))
+            freezeContext(conv)
+            persist(conv)
+            append(conv, ChatMessage(Role.NOTICE, content = "Projektregeln neu geladen."))
         }
     }
 
@@ -459,7 +473,7 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
         }
         conv.frozenRulesHash = rules.hash
         // Übersprungene Regeldateien (gesperrt, zu groß, außerhalb des Projekts) sichtbar machen
-        rules.warnings.forEach { append(ChatMessage(Role.NOTICE, content = it, isError = true)) }
+        rules.warnings.forEach { append(conv, ChatMessage(Role.NOTICE, content = it, isError = true)) }
     }
 
     private suspend fun generateTitle(conv: Conversation) {
@@ -468,21 +482,16 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
         val model = AssistantSettings.get().smallModel?.takeIf { it.isNotBlank() } ?: conv.model
         try {
             val client = withContext(Dispatchers.IO) { LiteLlmClient.fromSettings() }
-            val body = buildJsonObject {
-                put("model", model)
-                put("messages", JsonArray(listOf(
-                    buildJsonObject { put("role", "system"); put("content", Prompts.TITLE) },
-                    buildJsonObject { put("role", "user"); put("content", "Frage: ${firstUser.take(1500)}\n\nAntwort: ${answer.take(1500)}") },
-                )))
-                put("max_tokens", 30)
-            }
+            val body = UtilityRequest.body(
+                model, Prompts.TITLE, "Frage: ${firstUser.take(1500)}\n\nAntwort: ${answer.take(1500)}",
+                maxTokens = TITLE_MAX_TOKENS, reasoning = false,
+            )
             val title = client.streamChat(body).content.trim().trim('"', '\'', '.', '#', ' ').lineSequence().firstOrNull().orEmpty()
-            if (title.isNotBlank()) {
-                conv.title = title.take(80)
-                conv.titleGenerated = true
-                persist()
-                emit(AgentEvent.ConversationChanged(conv.id))
-            }
+            if (title.isBlank()) throw LlmException("Leere Antwort")
+            conv.title = title.take(80)
+            conv.titleGenerated = true
+            persist(conv)
+            if (conv === current) emit(AgentEvent.ConversationChanged(conv.id))
         } catch (e: Exception) {
             LOG.info("Titel konnte nicht erzeugt werden: ${e.message}")
             conv.title = firstUser.lineSequence().first().take(60)
@@ -500,7 +509,7 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
     var pendingQuestion: PendingQuestion? = null
         private set
 
-    override suspend fun askUser(questions: List<UserQuestion>): QuestionResponse = questionLock.withLock {
+    private suspend fun askUser(questions: List<UserQuestion>): QuestionResponse = questionLock.withLock {
         val pending = PendingQuestion(UUID.randomUUID().toString(), questions)
         val answer = CompletableDeferred<QuestionResponse>()
         questionAnswer = answer
@@ -520,26 +529,36 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
         if (pendingQuestion?.id == id) questionAnswer?.complete(response)
     }
 
-    // ------------------------------------------------------------ RunHost
+    // ------------------------------------------------------------ Verlauf und Ereignisse
 
-    override fun append(message: ChatMessage) {
-        val conv = current
+    /** Gegenstelle eines Laufs: schreibt immer in den Chat, für den er gestartet wurde. */
+    private inner class ConversationHost(private val conv: Conversation) : RunHost {
+        override fun append(message: ChatMessage) = append(conv, message)
+        override fun emit(event: AgentEvent) {
+            if (conv === current) this@ChatService.emit(event)
+        }
+        override fun persist() = persist(conv)
+        override suspend fun askUser(questions: List<UserQuestion>): QuestionResponse = this@ChatService.askUser(questions)
+    }
+
+    private fun append(message: ChatMessage) = append(current, message)
+
+    private fun append(conv: Conversation, message: ChatMessage) {
         val index = synchronized(conv) {
             conv.messages += message
             conv.updatedAt = System.currentTimeMillis()
             conv.messages.lastIndex
         }
-        emit(AgentEvent.MessageAdded(message, index))
+        if (conv === current) emit(AgentEvent.MessageAdded(message, index))
     }
 
-    override fun emit(event: AgentEvent) {
+    private fun emit(event: AgentEvent) {
         val app = ApplicationManager.getApplication()
         if (app.isDispatchThread) listeners.forEach { it(event) }
         else app.invokeLater({ listeners.forEach { it(event) } }, project.disposed)
     }
 
-    override fun persist() {
-        val conv = current
+    private fun persist(conv: Conversation) {
         if (conv.messages.none { it.role == Role.USER }) return
         scope.launch(Dispatchers.IO) { synchronized(conv) { store.save(conv) } }
     }
@@ -552,6 +571,8 @@ class ChatService(private val project: Project, private val scope: CoroutineScop
     companion object {
         private val LOG = logger<ChatService>()
         private const val FORK_SUFFIX = " (Fork)"
+        /** Großzügig: Reasoning-Modelle verbrauchen einen Teil davon, bevor der Titel kommt. */
+        private const val TITLE_MAX_TOKENS = 4_000
         fun get(project: Project): ChatService = project.service()
     }
 }

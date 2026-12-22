@@ -30,6 +30,28 @@ class FrontmatterTest {
     }
 
     @Test
+    fun `trailing comments are removed outside quotes`() {
+        val parsed = Frontmatter.parse(
+            """
+            ---
+            description: Don't touch C# files # Hinweis
+            title: "Ticket # 12"   # Kommentar
+            applies_to: [src/, "a # b/"] # Liste
+            globs: # folgt als Block
+              - "*.twig"   # Templates
+              - templates/ # mehr
+            ---
+            Inhalt # bleibt
+            """.trimIndent(),
+        )
+        assertEquals("Don't touch C# files", parsed.value("description"))
+        assertEquals("Ticket # 12", parsed.value("title"))
+        assertEquals(listOf("src/", "a # b/"), parsed.list("applies_to"))
+        assertEquals(listOf("*.twig", "templates/"), parsed.list("globs"))
+        assertEquals("Inhalt # bleibt", parsed.body)
+    }
+
+    @Test
     fun `text without frontmatter is returned unchanged`() {
         assertEquals("# Titel\n---\nText", Frontmatter.parse("# Titel\n---\nText").body)
         // Nicht geschlossenes Frontmatter: kein Frontmatter
@@ -54,6 +76,18 @@ class ScopedRulesTest {
         // "files" ohne Muster kann nie greifen – wird manuell
         assertEquals(RuleApply.MANUAL, rule("---\napply: files\n---\nText").apply)
         assertNull(RulesLoader.parseRule("x.md", "---\napply: manual\n---\n   "))
+    }
+
+    @Test
+    fun `README example is parsed as documented`() {
+        val header = "---\napplies_to: \"src/Legacy/, *.twig\"   # gitignore-Syntax; ohne Angabe gilt die Regel immer\n"
+        val files = rule(header + "description: Regeln für Legacy-Code\n---\nKeine neuen Abhängigkeiten")
+        assertEquals(RuleApply.FILES, files.apply)
+        assertEquals(listOf("src/Legacy/", "*.twig"), files.patterns)
+        assertTrue(files.matches("src/Legacy/Old/Invoice.php"))
+        assertTrue(files.matches("templates/base.html.twig"))
+        val manual = rule(header + "apply: manual                       # optional: nur auf Anforderung\n---\nText")
+        assertEquals(RuleApply.MANUAL, manual.apply)
     }
 
     @Test

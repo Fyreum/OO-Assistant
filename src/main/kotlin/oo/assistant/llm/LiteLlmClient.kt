@@ -93,6 +93,7 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
                     }
                     if (line.startsWith("data:")) receivedData = true
                 }
+                if (!accumulator.complete) throw IncompleteStreamException()
                 return@withContext accumulator.result()
             } catch (e: LlmException) {
                 ensureActive()
@@ -104,7 +105,7 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
                 // Abbruch (Stopp-Button) schließt den Stream → IOException; das ist kein Fall für den Retry
                 ensureActive()
                 if (receivedData || attempt >= MAX_ATTEMPTS) {
-                    if (e is IdleTimeoutException) throw LlmException(e.message.orEmpty(), cause = e)
+                    if (e is IdleTimeoutException || e is IncompleteStreamException) throw LlmException(e.message.orEmpty(), cause = e)
                     throw LlmException("Verbindung zu LiteLLM fehlgeschlagen: ${e.message}", cause = e)
                 }
                 LOG.info("LiteLLM-Verbindung fehlgeschlagen (${e.message}), Versuch $attempt – erneuter Versuch")
@@ -283,6 +284,10 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
 
     /** Leerlauf im Stream; vor dem ersten Datenpaket greift der normale Retry für Verbindungsfehler. */
     private class IdleTimeoutException(message: String) : java.io.IOException(message)
+
+    /** Stream endete ohne Abschluss: Text und Tool-Argumente sind womöglich abgeschnitten. */
+    private class IncompleteStreamException :
+        java.io.IOException("Die Antwort von LiteLLM brach vorzeitig ab (Verbindung ohne Abschluss beendet).")
 
     private fun httpError(status: Int, body: String, location: String? = null): LlmException {
         val message = try {

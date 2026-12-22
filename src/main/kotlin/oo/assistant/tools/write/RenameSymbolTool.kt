@@ -1,12 +1,15 @@
 package oo.assistant.tools.write
 
+import com.intellij.lang.injection.InjectedLanguageManager
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.smartReadAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.util.Ref
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.psi.PsiDirectory
 import com.intellij.psi.PsiElement
-import com.intellij.psi.search.GlobalSearchScope
-import com.intellij.psi.search.searches.ReferencesSearch
+import com.intellij.psi.PsiFile
+import com.intellij.refactoring.ConflictsDialogBase
 import com.intellij.refactoring.rename.RenameProcessor
 import com.intellij.usageView.UsageInfo
 import com.intellij.util.containers.MultiMap
@@ -16,7 +19,6 @@ import kotlinx.serialization.json.JsonObject
 import oo.assistant.sandbox.AccessDeniedException
 import oo.assistant.sandbox.ToolInputException
 import oo.assistant.tools.beforeWrite
-import oo.assistant.tools.checkWriteScope
 import oo.assistant.tools.resolveForWrite
 import oo.assistant.tools.AgentTool
 import oo.assistant.tools.ToolAccess
@@ -53,66 +55,34 @@ class RenameSymbolTool : AgentTool {
         val newName = args.reqString("new_name").trim()
         if (newName.isEmpty()) throw ToolInputException("new_name ist leer.")
 
-        val (target, files) = smartReadAction(ctx.project) {
+        val target = smartReadAction(ctx.project) {
             val doc = ToolSupport.document(file)
             val psi = ToolSupport.psiFile(ctx.project, file) ?: throw ToolInputException("Keine PSI.")
             val t = PsiLocator.targets(psi, PsiLocator.offset(doc, line, symbol)).firstOrNull()
                 ?: throw ToolInputException("Symbol '$symbol' in Zeile $line nicht auflösbar.")
-            val declFile = t.containingFile?.virtualFile ?: throw ToolInputException("Deklaration ohne Datei.")
-            val set = LinkedHashSet<VirtualFile>()
-            set += declFile
-            ReferencesSearch.search(t, GlobalSearchScope.projectScope(ctx.project)).forEach(com.intellij.util.Processor { ref ->
-                ref.element.containingFile?.virtualFile?.let { set += it }
-                true
-            })
-            t to set.toList()
+            if (t.containingFile?.virtualFile == null) throw ToolInputException("Deklaration ohne Datei.")
+            t
         }
-        // Alle betroffenen Dateien müssen im Projekt liegen, beschreibbar sein und im Schreibbereich liegen – sonst
-        // wird die ganze Umbenennung abgelehnt (nie nur ein Teil davon).
-        val snapshots = mutableListOf<Pair<String, String>>()
-        for (vf in files) {
-            val rel = ctx.sandbox.relativePath(vf)
-            try {
-                ctx.resolveForWrite(rel)
-                // Benennt die Refaktorierung die Datei mit um (PHP-Klasse → Datei), muss auch der neue Name erlaubt sein
-                if (ctx.writeScope != null && vf.nameWithoutExtension == symbol) {
-                    val renamed = rel.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" } +
-                        newName + (vf.extension?.let { ".$it" } ?: "")
-                    ctx.checkWriteScope(renamed)
-                }
-            } catch (e: AccessDeniedException) {
-                return ToolResult.error(
-                    "Umbenennen abgebrochen, nichts wurde geändert: betroffene Datei '$rel' darf nicht geändert werden (${e.message}).",
-                )
+        val rename = withContext(Dispatchers.EDT) {
+            CheckedRename(ctx, target, symbol, newName).also {
+                it.setPreviewUsages(false)
+                it.run()
+                if (it.performed) FileDocumentManager.getInstance().saveAllDocuments()
             }
-            snapshots += rel to FileWrites.readText(vf)
         }
-        snapshots.forEach { (rel, content) -> ctx.beforeWrite(rel, content) }
-        // Relative Pfade vor dem Umbenennen merken: Die Refaktorierung kann Dateien mit umbenennen (PHP-Klasse → Datei).
-        val pathsBefore = files.associateWith { ctx.sandbox.relativePath(it) }
-
-        val conflicts = mutableListOf<String>()
-        withContext(Dispatchers.EDT) {
-            val processor = object : RenameProcessor(ctx.project, target, newName, false, false) {
-                override fun showConflicts(conflicts: MultiMap<PsiElement, String>, usages: Array<out UsageInfo>?): Boolean {
-                    if (!conflicts.isEmpty) {
-                        conflicts.values().forEach { conflictsOut(it) }
-                        return false
-                    }
-                    return true
-                }
-
-                private fun conflictsOut(message: String) {
-                    conflicts += message.replace(Regex("<[^>]+>"), "")
-                }
-            }
-            processor.setPreviewUsages(false)
-            processor.run()
-            FileDocumentManager.getInstance().saveAllDocuments()
+        rename.rejection?.let { return ToolResult.error("Umbenennen abgebrochen, nichts wurde geändert: $it") }
+        if (!rename.performed) {
+            return ToolResult.error(
+                if (rename.conflicts.isNotEmpty()) {
+                    "Umbenennen wegen Konflikten abgebrochen, nichts wurde geändert:\n" + rename.conflicts.take(10).joinToString("\n") { "- $it" }
+                } else {
+                    "Umbenennen nicht ausgeführt, nichts wurde geändert: Die IDE hat es abgelehnt oder zeigt dem Nutzer eine Vorschau " +
+                        "(unsichere, z. B. dynamische Verwendungen), die erst bestätigt werden muss."
+                },
+            )
         }
-        if (conflicts.isNotEmpty()) {
-            return ToolResult.error("Umbenennen wegen Konflikten abgebrochen:\n" + conflicts.take(10).joinToString("\n") { "- $it" })
-        }
+        val pathsBefore = rename.pathsBefore
+        val files = pathsBefore.keys
         // Von der Refaktorierung umbenannte/verschobene Dateien: neuen Pfad als "existierte vorher nicht" erfassen. Das Review zeigt
         // dann alt = gelöscht, neu = hinzugefügt; Verwerfen stellt die alte Datei wieder her und löscht die neue.
         val renamedFiles = mutableListOf<String>()
@@ -137,5 +107,78 @@ class RenameSymbolTool : AgentTool {
             warnings.forEach { append('\n').append(it) }
         }
         return ToolResult(text, summary = "${files.size} Datei(en)")
+    }
+
+    /**
+     * Umbenennung, die vor der ersten Änderung alle betroffenen Dateien prüft und für das Review anmeldet. Welche das sind,
+     * steht erst in [preprocessUsages] fest: Die IDE benennt auch überschriebene bzw. überschreibende Methoden in
+     * Interfaces, Eltern- und Kindklassen samt deren Verwendungen um.
+     */
+    private class CheckedRename(
+        private val ctx: ToolContext,
+        target: PsiElement,
+        private val symbol: String,
+        private val newName: String,
+    ) : RenameProcessor(ctx.project, target, newName, false, false) {
+        /** Grund, warum die ganze Umbenennung abgelehnt wurde (nie nur ein Teil davon). */
+        var rejection: String? = null
+            private set
+        var performed = false
+            private set
+        val conflicts = mutableListOf<String>()
+        /** Betroffene Dateien mit ihren Pfaden vor dem Umbenennen (PHP-Klasse → Datei wird mit umbenannt). */
+        val pathsBefore = LinkedHashMap<VirtualFile, String>()
+
+        override fun preprocessUsages(refUsages: Ref<Array<UsageInfo>>): Boolean {
+            if (!super.preprocessUsages(refUsages)) return false
+            try {
+                checkAndTrack(refUsages.get())
+            } catch (e: AccessDeniedException) {
+                rejection = e.message
+            } catch (e: ToolInputException) {
+                rejection = e.message
+            }
+            return rejection == null
+        }
+
+        override fun performRefactoring(usages: Array<UsageInfo>) {
+            performed = true
+            super.performRefactoring(usages)
+        }
+
+        /** Die IDE zeigt Konflikte in einem Dialog; bricht der Nutzer dort ab, erfährt das Modell den Grund. */
+        override fun prepareConflictsDialog(conflicts: MultiMap<PsiElement, String>, usages: Array<UsageInfo>?): ConflictsDialogBase {
+            conflicts.values().mapTo(this.conflicts) { it.replace(Regex("<[^>]+>"), "") }
+            return super.prepareConflictsDialog(conflicts, usages)
+        }
+
+        private fun checkAndTrack(usages: Array<UsageInfo>) {
+            for (element in elements) {
+                if (element is PsiDirectory) throw AccessDeniedException("Ordner '${element.name}' würde mit umbenannt – das ist hier nicht möglich.")
+                fileOf(element)?.let { pathsBefore.putIfAbsent(it, ctx.sandbox.relativePath(it)) }
+            }
+            for (usage in usages) {
+                (usage.element?.let(::fileOf) ?: usage.virtualFile)?.let { pathsBefore.putIfAbsent(it, ctx.sandbox.relativePath(it)) }
+            }
+            // Erst alle prüfen, dann anmelden: Eine abgelehnte Umbenennung hinterlässt keine Spuren im Review
+            val renamedFiles = elements.filterIsInstance<PsiFile>().associate { it.virtualFile to getNewName(it) }
+            for ((vf, rel) in pathsBefore) {
+                try {
+                    ctx.resolveForWrite(rel)
+                    // Benennt die Refaktorierung die Datei mit um (PHP-Klasse → Datei), muss auch der neue Name erlaubt sein
+                    val fileName = renamedFiles[vf]
+                        ?: (newName + (vf.extension?.let { ".$it" } ?: "")).takeIf { vf.nameWithoutExtension == symbol }
+                    if (fileName != null) ctx.resolveForWrite((rel.substringBeforeLast('/', "") + "/" + fileName).removePrefix("/"))
+                } catch (e: AccessDeniedException) {
+                    throw AccessDeniedException("betroffene Datei '$rel' darf nicht geändert werden (${e.message}).")
+                }
+            }
+            val contents = pathsBefore.map { (vf, rel) -> rel to ToolSupport.document(vf).text }
+            contents.forEach { (rel, content) -> ctx.beforeWrite(rel, content) }
+        }
+
+        /** Datei auf der Platte (bei eingebettetem Code die umgebende). */
+        private fun fileOf(element: PsiElement): VirtualFile? =
+            InjectedLanguageManager.getInstance(ctx.project).getTopLevelFile(element)?.virtualFile
     }
 }

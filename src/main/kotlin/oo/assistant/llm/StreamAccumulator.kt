@@ -38,6 +38,8 @@ class StreamAccumulator {
     private var reasoningBlockEnded = false
     var done: Boolean = false
         private set
+    /** Der Stream wurde regulär abgeschlossen (`finish_reason` oder `[DONE]`), nicht mittendrin beendet. */
+    val complete: Boolean get() = done || finishReason != null
 
     private class PartialThinking(val type: String, val text: StringBuilder = StringBuilder(), var signature: String? = null, var data: String? = null)
 

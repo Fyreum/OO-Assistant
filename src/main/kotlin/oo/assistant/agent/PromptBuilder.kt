@@ -13,6 +13,7 @@ import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.Conversation
 import oo.assistant.chat.ImageRef
 import oo.assistant.chat.Role
+import oo.assistant.llm.ToolArguments
 import oo.assistant.settings.CacheMode
 
 /**
@@ -99,7 +100,7 @@ class PromptBuilder(
         val source = all.withIndex()
             .filter { compaction == null || it.index >= compaction.keepFromIndex }
             .map { it.value }
-            .filter { it.sentToModel }
+            .filter { it.sentToModel && !isEmptyAnswer(it) }
         val result = mutableListOf<ChatMessage>()
         if (compaction != null) {
             // Wie Codex: Zusammenfassung als User-Nachricht mit festem Präfix; der Text ist deterministisch (Cache-Präfix)
@@ -138,6 +139,13 @@ class PromptBuilder(
         return result
     }
 
+    /**
+     * Antwort ohne Text und ohne Tool-Aufruf (z. B. Ausgabelimit schon beim Nachdenken erreicht): Anbieter lehnen sie
+     * in jeder weiteren Anfrage ab. Sie bleibt im Verlauf sichtbar, wird aber nie gesendet.
+     */
+    private fun isEmptyAnswer(msg: ChatMessage): Boolean =
+        msg.role == Role.ASSISTANT && msg.content.isNullOrBlank() && msg.toolCalls.isEmpty()
+
     private fun toApi(msg: ChatMessage, breakpoint: Boolean): JsonObject = buildJsonObject {
         when (msg.role) {
             Role.USER -> {
@@ -152,7 +160,7 @@ class PromptBuilder(
             Role.ASSISTANT -> {
                 put("role", "assistant")
                 val text = msg.content.orEmpty()
-                if (text.isEmpty()) put("content", JsonNull) else put("content", content(text, breakpoint && msg.toolCalls.isEmpty()))
+                if (text.isBlank()) put("content", JsonNull) else put("content", content(text, breakpoint && msg.toolCalls.isEmpty()))
                 if (sendThinking && msg.thinkingBlocks.isNotEmpty()) {
                     put("thinking_blocks", buildJsonArray {
                         for (block in msg.thinkingBlocks) add(buildJsonObject {
@@ -170,7 +178,7 @@ class PromptBuilder(
                             put("type", "function")
                             putJsonObject("function") {
                                 put("name", call.name)
-                                put("arguments", call.arguments)
+                                put("arguments", ToolArguments.sendable(call.arguments))
                             }
                         })
                     })

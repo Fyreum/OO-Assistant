@@ -168,8 +168,12 @@ class McpAgentTool(private val server: McpServerConfig, private val tool: McpToo
 
     override suspend fun execute(ctx: ToolContext, args: JsonObject): ToolResult {
         if (access == ToolAccess.WRITE && server.confirmWrites) {
-            val preview = PRETTY.encodeToString(JsonObject.serializer(), args).take(1_500)
-            val allowed = ctx.confirm("MCP-Tool „${tool.name}“ auf dem Server „${server.name}“ ausführen?\n\nArgumente:\n$preview")
+            // Nie kürzen: Der Nutzer muss alles sehen können, was tatsächlich an den Server geht
+            val details = PRETTY.encodeToString(JsonObject.serializer(), args)
+            val fields = if (args.isEmpty()) "keine" else args.keys.joinToString(", ")
+            val allowed = ctx.confirmDetails(
+                "MCP-Tool „${tool.name}“ auf dem Server „${server.name}“ ausführen?\n\nArgumente (${details.length} Zeichen): $fields", details,
+            )
             if (!allowed) return ToolResult.error("Vom Nutzer abgelehnt.")
         }
         val result = McpManager.get().call(server.id, tool.name, args)

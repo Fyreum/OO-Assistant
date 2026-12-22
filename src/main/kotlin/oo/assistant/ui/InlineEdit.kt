@@ -228,9 +228,10 @@ class InlineEditSession(
             return
         }
         val text = document.text
-        val start = marker.startOffset + prefix.length.coerceAtMost(marker.endOffset - marker.startOffset)
+        val start = contentStart()
         val end = marker.endOffset
         val current = text.substring(start, end)
+        val lines = touchedLines()
         // Nach dem ersten Vorschlag wird dieser umgeschrieben (Ersetzen statt Einfügen)
         val promptMode = if (applied) Mode.REPLACE else mode
         val (before, after) = when (promptMode) {
@@ -245,7 +246,7 @@ class InlineEditSession(
             try {
                 val prompt = InlineEditPrompt.build(rel, language(), before, if (promptMode == Mode.REPLACE) current else "", after, promptMode, instruction, history)
                 val code = request(model, prompt)
-                withContext(Dispatchers.EDT) { apply(code, expected = current, start = start) }
+                withContext(Dispatchers.EDT) { apply(code, expectedLines = lines) }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 withContext(kotlinx.coroutines.NonCancellable + Dispatchers.EDT) { afterFailure(null) }
                 throw e
@@ -284,14 +285,27 @@ class InlineEditSession(
         return InlineEditPrompt.extractCode(result.content)
     }
 
-    private fun apply(code: String?, expected: String, start: Int) {
+    /** Anfang des bearbeiteten Textes (hinter [prefix]). */
+    private fun contentStart(): Int = marker.startOffset + prefix.length.coerceAtMost(marker.endOffset - marker.startOffset)
+
+    /** Alle Zeilen, die der Bereich berührt – samt Eingaben direkt daneben, die der [marker] nicht erfasst. */
+    private fun touchedLines(): String = document.getText(TextRange(
+        document.getLineStartOffset(document.getLineNumber(contentStart())),
+        document.getLineEndOffset(document.getLineNumber(marker.endOffset)),
+    ))
+
+    /** Übernimmt [code] an der aktuellen Stelle des Bereichs: Der Nutzer kann inzwischen darüber getippt haben. */
+    private fun apply(code: String?, expectedLines: String) {
         if (disposed) return
-        val end = marker.endOffset
-        if (!marker.isValid || start > end || document.getText(TextRange(start, end)) != expected) {
+        val inserting = !applied && mode == Mode.INSERT_AFTER
+        // Beim Einfügen zählt nur die Stelle: immer hinter die ganze Zeile, auch wenn dort weitergetippt wurde
+        if (!marker.isValid || (!inserting && touchedLines() != expectedLines)) {
             afterFailure("Der Bereich wurde während der Erzeugung geändert – nichts übernommen.")
             return
         }
-        if (code == null || code == expected || (mode != Mode.REPLACE && !applied && code.isBlank())) {
+        val end = if (inserting) document.getLineEndOffset(document.getLineNumber(marker.endOffset)) else marker.endOffset
+        val start = if (inserting) end else contentStart()
+        if (code == null || code == document.getText(TextRange(start, end)) || (mode != Mode.REPLACE && !applied && code.isBlank())) {
             afterFailure("Keine Änderung vorgeschlagen.")
             return
         }
@@ -301,14 +315,13 @@ class InlineEditSession(
         }
         val tracker = ChangeTracker.get(project)
         if (!applied) tracker.beforeChange(rel, document.text, 0, null, historyLabel = "OO Assistant: vor Inline-Bearbeitung")
-        val regionStart = marker.startOffset
-        val replacement = if (applied || mode != Mode.INSERT_AFTER) code else prefix + code
-        val replaceFrom = if (applied) start else regionStart
+        val regionStart = if (inserting) start else marker.startOffset
+        val replacement = if (inserting) prefix + code else code
         WriteCommandAction.writeCommandAction(project).withName("OO Assistant: Inline-Bearbeitung").run<RuntimeException> {
-            document.replaceString(replaceFrom, end, replacement)
+            document.replaceString(start, end, replacement)
         }
         marker.dispose()
-        marker = document.createRangeMarker(regionStart, replaceFrom + replacement.length)
+        marker = document.createRangeMarker(regionStart, start + replacement.length)
         applied = true
         highlight(generating = false)
         showBanner(generating = false)
@@ -330,7 +343,7 @@ class InlineEditSession(
 
     private fun accept() {
         if (!marker.isValid) return Disposer.dispose(this)
-        val from = document.getLineNumber(marker.startOffset + prefix.length.coerceAtMost(marker.endOffset - marker.startOffset))
+        val from = document.getLineNumber(contentStart())
         val to = document.getLineNumber(marker.endOffset)
         Disposer.dispose(this)
         service.scope.launch { ChangeTracker.get(project).acceptLines(rel, from, to) }
@@ -366,7 +379,7 @@ class InlineEditSession(
         highlighter?.let { editor.markupModel.removeHighlighter(it) }
         highlighter = null
         if (!marker.isValid) return
-        val start = marker.startOffset + prefix.length.coerceAtMost(marker.endOffset - marker.startOffset)
+        val start = contentStart()
         val color = when {
             generating -> PENDING
             originalText.isEmpty() -> TextDiffType.INSERTED.getColor(editor)
@@ -388,7 +401,7 @@ class InlineEditSession(
             panel.createActionLabel("Abbrechen") { job?.cancel() }
         } else {
             val lines = if (marker.isValid) {
-                val from = document.getLineNumber(marker.startOffset + prefix.length.coerceAtMost(marker.endOffset - marker.startOffset)) + 1
+                val from = document.getLineNumber(contentStart()) + 1
                 val to = document.getLineNumber(marker.endOffset) + 1
                 if (from == to) "Zeile $from" else "Zeilen $from–$to"
             } else ""

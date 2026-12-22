@@ -13,7 +13,8 @@ package oo.assistant.agent
  * ```
  *
  * Unterstützt `key: value` (optional in Anführungszeichen), Inline-Listen `[a, b]` und Block-Listen
- * (`key:` gefolgt von Zeilen `- wert`). Schlüssel werden kleingeschrieben; alles andere wird ignoriert.
+ * (`key:` gefolgt von Zeilen `- wert`). Kommentare (` # …` außerhalb von Anführungszeichen) entfallen wie in YAML.
+ * Schlüssel werden kleingeschrieben; alles andere wird ignoriert.
  */
 object Frontmatter {
 
@@ -35,7 +36,7 @@ object Frontmatter {
             val trimmed = line.trimStart()
             if (trimmed.startsWith("- ") || trimmed == "-") {
                 val key = listKey ?: continue
-                fields.getOrPut(key) { mutableListOf() } += unquote(trimmed.removePrefix("-").trim())
+                fields.getOrPut(key) { mutableListOf() } += unquote(stripComment(trimmed.removePrefix("-").trim()))
                 continue
             }
             val colon = line.indexOf(':')
@@ -44,7 +45,7 @@ object Frontmatter {
                 continue
             }
             val key = line.substring(0, colon).trim().lowercase()
-            val value = line.substring(colon + 1).trim()
+            val value = stripComment(line.substring(colon + 1).trim())
             listKey = null
             when {
                 value.isEmpty() -> {
@@ -63,6 +64,24 @@ object Frontmatter {
     /** Kommagetrennte Liste (Werte optional in Anführungszeichen). */
     fun splitList(value: String): List<String> =
         value.split(',').map { unquote(it.trim()) }.filter { it.isNotEmpty() }
+
+    /**
+     * Entfernt einen Kommentar am Zeilenende: `#` am Anfang oder nach Leerraum, außerhalb von Anführungszeichen (`C#` und
+     * `"a # b"` bleiben). Anführungszeichen zählen nur am Anfang eines Werts bzw. Listeneintrags (`Don't` öffnet keine).
+     */
+    private fun stripComment(value: String): String {
+        var quote: Char? = null
+        var atStart = true
+        for ((i, c) in value.withIndex()) {
+            when {
+                quote != null -> if (c == quote) quote = null
+                c == '#' && (i == 0 || value[i - 1].isWhitespace()) -> return value.substring(0, i).trimEnd()
+                atStart && (c == '"' || c == '\'') -> quote = c
+            }
+            atStart = c == ',' || c == '[' || (atStart && c.isWhitespace())
+        }
+        return value
+    }
 
     private fun unquote(value: String): String {
         val v = value.trim()

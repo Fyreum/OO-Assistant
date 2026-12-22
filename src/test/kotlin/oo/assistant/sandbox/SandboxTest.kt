@@ -200,6 +200,56 @@ class PathPolicyTest {
     }
 
     @Test
+    fun `write protection cannot be bypassed with a junction`() {
+        val root = tmp.root.toPath()
+        val p = policy()
+        Files.createDirectories(root.resolve(".git/hooks"))
+        Files.createDirectories(root.resolve("src/public"))
+        junction(root.resolve("src/link"), root.resolve(".git"))
+        junction(root.resolve("src/alias"), root.resolve("src/public"))
+        // Vorhandener und noch nicht vorhandener Ordner hinter der Junction
+        assertDenied { p.resolveForWrite("src/link/hooks/post-commit") }
+        assertDenied { p.resolveForWrite("src/link/neu/x.txt") }
+        assertDenied { p.resolveForWrite("src/link") }
+        // Lesen bleibt erlaubt, ebenso Junctions auf nicht geschützte Ordner
+        p.resolveForRead("src/link/config")
+        p.resolveForWrite("src/alias/x.txt")
+        assertEquals("src/public/x.txt", p.realRelative(root.resolve("src/alias/x.txt")))
+    }
+
+    @Test
+    fun `write protection cannot be bypassed with 8_3 short names`() {
+        val root = tmp.root.toPath()
+        val p = policy()
+        Files.createDirectories(root.resolve(".git/hooks"))
+        Assume.assumeTrue("Volume ohne 8.3-Kurznamen", Files.isDirectory(root.resolve("GIT~1")))
+        assertDenied { p.resolveForWrite("GIT~1/hooks/post-commit") }
+        assertDenied { p.resolveForWrite("GIT~1/neu/x.txt") }
+        assertEquals(".git/hooks/post-commit", p.realRelative(root.resolve("GIT~1/hooks/post-commit")))
+    }
+
+    @Test
+    fun `deny list applies to new files behind a junction`() {
+        val root = tmp.root.toPath()
+        Files.createDirectories(root.resolve("config"))
+        val p = PathPolicy(root, GlobRules(listOf("/config/private.txt")), GlobRules(emptyList()))
+        junction(root.resolve("link"), root.resolve("config"))
+        assertDenied { p.resolveForRead("link/private.txt") }
+        p.resolveForRead("link/public.txt")
+    }
+
+    /** Junctions gehen unter Windows ohne besondere Rechte; sonst Symlink. */
+    private fun junction(link: java.nio.file.Path, target: java.nio.file.Path) {
+        if (System.getProperty("os.name").startsWith("Windows")) {
+            val exit = ProcessBuilder("cmd", "/c", "mklink", "/J", link.toString(), target.toString())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor()
+            Assume.assumeTrue("Junction kann nicht angelegt werden", exit == 0)
+        } else {
+            Files.createSymbolicLink(link, target)
+        }
+    }
+
+    @Test
     fun `managed write deny applies through path policy`() {
         val root = tmp.root.toPath()
         val p = PathPolicy(

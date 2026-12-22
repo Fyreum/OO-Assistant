@@ -10,6 +10,7 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiComment
@@ -46,8 +47,12 @@ object ToolSupport {
             ?: throw ToolInputException("'${file.name}' kann nicht als Text gelesen werden.")
     }
 
+    /**
+     * Text einer Datei, ohne dafür ein Document anzulegen – mit denselben Zeilenenden (`\n`), die ein Document liefert.
+     * So bleiben Inhalt und Hash gleich, egal ob die Datei gerade geöffnet ist.
+     */
     fun text(file: VirtualFile): String =
-        FileDocumentManager.getInstance().getCachedDocument(file)?.text ?: VfsUtilCore.loadText(file)
+        FileDocumentManager.getInstance().getCachedDocument(file)?.text ?: StringUtil.convertLineSeparators(VfsUtilCore.loadText(file))
 
     fun psiFile(project: Project, file: VirtualFile): PsiFile? = PsiManager.getInstance(project).findFile(file)
 

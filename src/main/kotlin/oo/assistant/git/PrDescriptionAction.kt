@@ -79,7 +79,7 @@ class PrDescriptionAction : DumbAwareAction(
             append("Commits (").append(commits.size).append(if (commits.size >= MAX_COMMITS) "+, newest $MAX_COMMITS shown" else "")
                 .append(", oldest first):\n")
             commits.sortedBy { it.commitTime }.forEach { append(CommitRenderer.header(it)) }
-            append('\n').append(DiffCollector.collect(project, changes))
+            append('\n').append(DiffCollector.collect(project, changes, maxLinesPerFile = DiffCollector.SUMMARY_LINES))
         }
     }
 

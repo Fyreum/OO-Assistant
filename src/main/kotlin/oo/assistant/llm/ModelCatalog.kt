@@ -6,6 +6,8 @@ import com.intellij.openapi.diagnostic.logger
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import oo.assistant.settings.AssistantSettings
+import oo.assistant.settings.CredentialsStore
+import oo.assistant.settings.LiteLlmConnection
 
 /** Modelle und Kontextgrößen vom LiteLLM-Proxy (gecacht). */
 @Service(Service.Level.APP)
@@ -22,10 +24,23 @@ class ModelCatalog {
     @Volatile
     private var loadedAt: Long = 0
 
+    /** Verbindung, von der [models] und [info] stammen. */
+    @Volatile
+    private var loadedFor: LiteLlmConnection? = null
+
     suspend fun refresh(force: Boolean = false): List<String> = mutex.withLock {
-        if (!force && models.isNotEmpty() && System.currentTimeMillis() - loadedAt < 10 * 60_000) return models
-        val client = LiteLlmClient.fromSettings()
+        val connection = CredentialsStore.load()
+        if (connection != loadedFor) {
+            // Anderer Proxy oder Key: Modelle und Limits der alten Verbindung gelten nicht mehr – auch nicht, wenn das Laden scheitert
+            models = emptyList()
+            info = emptyMap()
+            loadedFor = null
+        } else if (!force && models.isNotEmpty() && System.currentTimeMillis() - loadedAt < 10 * 60_000) {
+            return models
+        }
+        val client = LiteLlmClient(connection)
         models = client.listModels()
+        loadedFor = connection
         info = try {
             client.modelInfo()
         } catch (e: Exception) {

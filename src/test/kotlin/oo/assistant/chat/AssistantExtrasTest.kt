@@ -84,6 +84,18 @@ class AssistantExtrasTest {
     }
 
     @Test
+    fun `empty or truncated commit reviews are not a clean result`() {
+        assertNull(CommitReviewResult.evaluate("OK", truncated = false))
+        for ((answer, truncated) in listOf("" to false, " \n" to false, "" to true, "OK" to true, "ISSUES" to true)) {
+            org.junit.Assert.assertThrows(answer, oo.assistant.llm.LlmException::class.java) { CommitReviewResult.evaluate(answer, truncated) }
+        }
+        val partial = CommitReviewResult.evaluate("ISSUES\n- `a.php:3` – hoch – SQL-Inj", truncated = true)!!
+        assertTrue(partial, partial.startsWith("- `a.php:3`"))
+        assertTrue(partial, partial.contains("möglicherweise unvollständig"))
+        assertEquals(1, CommitReviewResult.count(partial))
+    }
+
+    @Test
     fun `base branch candidates prefer main branches and skip current`() {
         val candidates = BaseBranches.candidates(
             "feature/x",

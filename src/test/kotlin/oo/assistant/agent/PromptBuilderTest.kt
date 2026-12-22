@@ -97,6 +97,20 @@ class PromptBuilderTest {
     }
 
     @Test
+    fun `empty answers are never sent and broken arguments are repaired`() {
+        val conv = conversation()
+        conv.messages += ChatMessage(Role.ASSISTANT, content = " ", reasoning = "nur nachgedacht")
+        conv.messages += ChatMessage(Role.USER, content = "Weiter")
+        conv.messages += ChatMessage(Role.ASSISTANT, content = "\n", toolCalls = listOf(ToolCall("t2", "read_file", "{\"path\":\"A")))
+        conv.messages += ChatMessage(Role.TOOL, content = "Fehler", toolCallId = "t2", toolName = "read_file")
+        val messages = PromptBuilder(CacheMode.NONE, false).build(conv, "m", tools, 1000, null).body["messages"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(listOf("system", "user", "assistant", "tool", "user", "assistant", "tool"), messages.map { it["role"]!!.jsonPrimitive.content })
+        val call = messages[5]
+        assertEquals(kotlinx.serialization.json.JsonNull, call["content"])
+        assertEquals("{}", call["tool_calls"]!!.jsonArray[0].jsonObject["function"]!!.jsonObject["arguments"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun `cache mode detection`() {
         assertEquals(CacheMode.ANTHROPIC, PromptBuilder.effectiveCacheMode(CacheMode.AUTO, "claude-sonnet-4", null))
         assertEquals(CacheMode.ANTHROPIC, PromptBuilder.effectiveCacheMode(CacheMode.AUTO, "firm-coder", "anthropic"))

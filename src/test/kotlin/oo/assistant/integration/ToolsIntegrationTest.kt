@@ -279,6 +279,138 @@ class ToolsIntegrationTest : HeavyPlatformTestCase() {
         assertTrue(problems.text, problems.text.contains("ERROR"))
     }
 
+    /** Auch die Kurzinfos zu composer.json/package.json im Projektkontext beachten Sperren. */
+    fun testProjectContextSkipsProtectedManifests() = runBlocking {
+        write("composer.json", """{"name":"acme/shop","require":{"php":"^8.3"}}""")
+        write("package.json", """{"dependencies":{"vue":"3"}}""")
+        val open = oo.assistant.agent.ProjectContextBuilder.build(project)
+        assertTrue(open, open.contains("acme/shop") && open.contains("vue"))
+        write(".aiignore", "composer.json\npackage.json\n")
+        val blocked = oo.assistant.agent.ProjectContextBuilder.build(project)
+        assertFalse(blocked, blocked.contains("acme/shop") || blocked.contains("vue") || blocked.contains("composer.json"))
+    }
+
+    /** Eine umbenannte Datei darf den Inhalt ihres gesperrten alten Pfads nicht in den Diff bringen. */
+    fun testDiffHidesContentOfProtectedOldPath() = runBlocking {
+        fun revision(rel: String, content: String) = com.intellij.openapi.vcs.changes.SimpleContentRevision(
+            content, com.intellij.vcsUtil.VcsUtil.getFilePath(Path.of(project.basePath!!, rel).toString(), false), "1",
+        )
+        fun diffOf(from: String) = runBlocking {
+            oo.assistant.vcs.DiffCollector.collect(project, listOf(
+                com.intellij.openapi.vcs.changes.Change(revision(from, "geheim=1\n"), revision("src/config.txt", "geheim=2\n")),
+            ))
+        }
+        val hidden = diffOf(".env")
+        assertFalse(hidden, hidden.contains("geheim"))
+        assertTrue(hidden, hidden.contains("src/config.txt"))
+        assertTrue(diffOf("src/old.txt").contains("geheim=1"))
+    }
+
+    /** Hash eines Anhangs: gleich, ob die Datei als Dokument geöffnet ist (LF) oder von der Platte kommt (CRLF). */
+    fun testTextNormalizesLineEndings() {
+        val file = write("src/crlf.txt", "a\r\nb\r\n")
+        assertTrue(String(file.contentsToByteArray()).contains("\r\n"))
+        val text = com.intellij.openapi.application.runReadActionBlocking {
+            assertNull(FileDocumentManager.getInstance().getCachedDocument(file))
+            oo.assistant.tools.ToolSupport.text(file)
+        }
+        assertEquals("a\nb\n", text)
+        assertEquals(docText("src/crlf.txt"), text)
+    }
+
+    fun testUndoGroupsDifferBetweenChats() {
+        val group = oo.assistant.tools.write.FileWrites::undoGroup
+        assertEquals(group("a", 1), group("a", 1))
+        assertFalse(group("a", 1) == group("b", 1))
+        assertFalse(group("a", 1) == group("a", 2))
+    }
+
+    fun testMcpConfirmationShowsAllArguments() = runBlocking {
+        val tool = oo.assistant.mcp.McpAgentTool(
+            oo.assistant.mcp.McpServerConfig(id = "x", name = "Jira", url = "http://127.0.0.1:1/mcp", access = oo.assistant.mcp.McpAccess.WRITE, confirmWrites = true),
+            oo.assistant.mcp.McpTool("create", null, "", JsonObject(emptyMap()), readOnly = null),
+        )
+        var shown: Pair<String, String>? = null
+        val base = ctx()
+        val ctx = ToolContext(
+            base.project, base.sandbox, base.changes, 1, "t", base.settings, base.readCache, 1, base.confirm,
+            confirmDetails = { message, details -> shown = message to details; false },
+        )
+        val result = tool.execute(ctx, args("body" to "x".repeat(5_000), "recipients" to "ende@example.com"))
+        assertTrue(result.isError)
+        val (message, details) = shown!!
+        assertTrue(message, message.contains("body, recipients"))
+        assertTrue(details.contains("x".repeat(5_000)) && details.contains("ende@example.com"))
+        com.intellij.openapi.application.invokeAndWaitIfNeeded {
+            val dialog = oo.assistant.ui.ToolConfirmDialog(project, message, details)
+            try {
+                assertEquals(details, dialog.detailsArea.text)
+            } finally {
+                dialog.close(com.intellij.openapi.ui.DialogWrapper.CANCEL_EXIT_CODE)
+            }
+        }
+    }
+
+    /** Die IDE benennt überschriebene Methoden mit um – auch deren Dateien müssen geprüft und im Review sein. */
+    fun testRenameTracksFilesOfOverriddenMembers() = runBlocking {
+        renameFixture("src")
+        val result = rename()
+        assertFalse(result.text, result.isError)
+        val tracker = ChangeTracker.get(project)
+        for (rel in listOf("src/Payable.php", "src/Order.php", "src/Shop.php")) {
+            assertTrue(rel, docText(rel).contains("settle("))
+            assertTrue(result.text, result.text.contains(rel))
+            assertNotNull(rel, tracker.snapshot(rel))
+        }
+        tracker.rejectAll()
+        for (rel in listOf("src/Payable.php", "src/Order.php", "src/Shop.php")) {
+            assertFalse(rel, docText(rel).contains("settle("))
+            assertTrue(rel, docText(rel).contains("pay("))
+        }
+    }
+
+    fun testRenameIsRejectedCompletelyWhenAnOverriddenMemberIsProtected() = runBlocking {
+        renameFixture("vendor")
+        val result = rename()
+        assertTrue(result.text, result.isError)
+        assertTrue(result.text, result.text.contains("vendor/Payable.php"))
+        assertRenameLeftNothingBehind("vendor")
+    }
+
+    fun testRenameIsRejectedCompletelyOutsideTheWriteScope() = runBlocking {
+        renameFixture("lib")
+        val scope = oo.assistant.sandbox.WriteScope(listOf("src/"))
+        val result = rename(scope)
+        assertTrue(result.text, result.isError)
+        assertTrue(result.text, result.text.contains("außerhalb deines Schreibbereichs"))
+        assertRenameLeftNothingBehind("lib")
+    }
+
+    private fun assertRenameLeftNothingBehind(interfaceDir: String) {
+        for (rel in listOf("$interfaceDir/Payable.php", "src/Order.php", "src/Shop.php")) {
+            assertFalse(rel, docText(rel).contains("settle("))
+            assertNull(rel, ChangeTracker.get(project).snapshot(rel))
+        }
+    }
+
+    private fun renameFixture(interfaceDir: String) {
+        write("$interfaceDir/Payable.php", "<?php\n\nnamespace App;\n\ninterface Payable\n{\n    public function pay(): void;\n}\n")
+        write("src/Order.php", "<?php\n\nnamespace App;\n\nclass Order implements Payable\n{\n    public function pay(): void {}\n}\n")
+        write("src/Shop.php", "<?php\n\nnamespace App;\n\nfunction checkout(Payable \$p): void\n{\n    \$p->pay();\n}\n")
+        com.intellij.openapi.project.DumbService.getInstance(project).waitForSmartMode()
+    }
+
+    /** `Order::pay` → `settle`. */
+    private suspend fun rename(scope: oo.assistant.sandbox.WriteScope? = null): oo.assistant.tools.ToolResult {
+        val base = ctx()
+        val ctx = ToolContext(
+            base.project, base.sandbox, base.changes, 1, "t", base.settings, base.readCache, base.callNumber, base.confirm, writeScope = scope,
+        )
+        return oo.assistant.tools.write.RenameSymbolTool().execute(
+            ctx, args("path" to "src/Order.php", "line" to 7, "symbol" to "pay", "new_name" to "settle"),
+        )
+    }
+
     private fun docText(rel: String): String = com.intellij.openapi.application.runReadActionBlocking {
         FileDocumentManager.getInstance().getDocument(root.findFileByRelativePath(rel)!!)!!.text
     }

@@ -286,6 +286,8 @@ class SubagentsTest {
         assertTrue(text, text.contains("## Subagent 1/3: Preise (investigate, 3 tool calls, 1 min 23 s)"))
         assertEquals("1/3 vollständig · 2 min", SubagentReports.summary(results, 120_000))
         assertEquals("1/3 vollständig · 2 min", SubagentReports.summaryOf(text, 120_000))
+        // So speichert ihn der Agent im Verlauf
+        assertEquals("1/3 vollständig · 2 min", SubagentReports.summaryOf("[#12] $text", 120_000))
         assertEquals("1 Berichte · 5 s", SubagentReports.summaryOf(SubagentReports.format(results.take(1)), 5_000))
         assertEquals(null, SubagentReports.summaryOf("run_subagents ist hier nicht verfügbar.", 1_000))
     }

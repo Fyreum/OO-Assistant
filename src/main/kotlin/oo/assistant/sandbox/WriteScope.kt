@@ -3,7 +3,7 @@ package oo.assistant.sandbox
 /**
  * Schreibbereich eines umsetzenden Sub-Agenten: Pfade bzw. Globs relativ zum Projekt-Root, immer verankert.
  * `src/Checkout/` = Ordner samt Inhalt, `src/Checkout/Cart.php` = eine Datei, `src/**/Payment*.php` = Glob.
- * Lesen ist davon unberührt; geprüft wird der aufgelöste, relative Pfad (nach [PathPolicy.resolveForWrite]).
+ * Lesen ist davon unberührt; geprüft wird das tatsächliche Ziel ([PathPolicy.realRelative]).
  */
 class WriteScope(patterns: List<String>) {
     val patterns: List<String> = patterns.map(::normalize).filter { it.isNotEmpty() }.distinct()

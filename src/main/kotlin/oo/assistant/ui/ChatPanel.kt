@@ -190,7 +190,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     /** Slash-Befehle (eingebaut + Prompt-Dateien); im Hintergrund aktualisiert. */
     private var commands: List<PromptCommand> = PromptLibrary.BUILTIN
 
-    /** Laufzustand laut letztem [AgentEvent.RunStateChanged] (der Job ist beim Ereignis evtl. noch aktiv). */
+    /** Laufzustand laut letztem [AgentEvent.RunStateChanged]. */
     private var running = service.isRunning
     private var reviewJob: Job? = null
 
@@ -586,6 +586,8 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     }
 
     private fun implementPlan() {
+        // Zuerst: Eine abgebrochene Bearbeitung stellt den vorherigen Modus wieder her
+        cancelEdit()
         composer.mode = ChatMode.CODE
         service.setMode(ChatMode.CODE)
         send(Prompts.IMPLEMENT_PLAN)
@@ -1079,6 +1081,8 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 }
                 updateReasoningLevels()
             } catch (e: Exception) {
+                // Nach einem Wechsel der Verbindung keine Modelle des alten Proxys mehr anbieten
+                composer.setModels(ModelCatalog.get().models)
                 composer.statusLabel.text = "Modelle nicht ladbar"
                 composer.statusLabel.toolTipText = e.message?.let { noHtml(it) }
             }

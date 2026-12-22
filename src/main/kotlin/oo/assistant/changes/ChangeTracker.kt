@@ -72,7 +72,8 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
 
     private val pending = LinkedHashMap<String, FileSnapshot>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
-    private val labeledRuns = HashSet<Int>()
+    /** Läufe mit Local-History-Marke: Chat und Laufnummer (die Nummern beginnen in jedem Chat bei 1). */
+    private val labeledRuns = HashSet<Pair<String?, Int>>()
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
 
     init {
@@ -98,8 +99,7 @@ class ChangeTracker(private val project: Project, private val scope: CoroutineSc
         val key = normalize(relPath)
         if (historyLabel != null) {
             runCatching { LocalHistory.getInstance().putSystemLabel(project, historyLabel) }
-        } else if (runId !in labeledRuns) {
-            labeledRuns += runId
+        } else if (labeledRuns.add(conversationId to runId)) {
             runCatching { LocalHistory.getInstance().putSystemLabel(project, "OO Assistant: vor Lauf #$runId") }
         }
         val existing = pending[key]

@@ -40,7 +40,7 @@ internal object FileWrites {
 
     /** Gruppen-ID des letzten Laufs; stark gehalten, da der Undo-Merger sie nur per SoftReference kennt. */
     @Volatile
-    private var lastUndoGroup: Pair<Int, String>? = null
+    private var lastUndoGroup: String? = null
 
     /**
      * Write-Command für Agent-Änderungen. Alle Textänderungen eines Laufs teilen Name und Gruppen-ID und werden
@@ -48,7 +48,7 @@ internal object FileWrites {
      * Rückfrage) zurück, Strg+Y stellt ihn wieder her. Eigene Eingaben des Nutzers zwischendurch bleiben eigene Schritte.
      */
     fun command(ctx: ToolContext, vararg files: PsiFile): WriteCommandAction.Builder {
-        val group = undoGroup(ctx.runId)
+        val group = undoGroup(ctx.conversationId, ctx.runId)
         return WriteCommandAction.writeCommandAction(ctx.project, *files)
             .withName("OO Assistant: Änderungen aus Lauf #${ctx.runId}")
             .withGroupId(group)
@@ -57,11 +57,14 @@ internal object FileWrites {
 
     /**
      * Dieselbe Gruppen-Instanz für alle Änderungen eines Laufs – auch wenn parallel laufende Sub-Agenten (sie schreiben
-     * unter der Laufnummer des Orchestrators) gleichzeitig ihre erste Änderung machen.
+     * unter der Laufnummer des Orchestrators) gleichzeitig ihre erste Änderung machen. Laufnummern beginnen in jedem
+     * Chat bei 1, daher gehört der Chat zum Schlüssel.
      */
     @Synchronized
-    private fun undoGroup(runId: Int): String =
-        lastUndoGroup?.takeIf { it.first == runId }?.second ?: "oo-assistant-run-$runId".also { lastUndoGroup = runId to it }
+    internal fun undoGroup(conversationId: String, runId: Int): String {
+        val id = "oo-assistant-run-$conversationId-$runId"
+        return lastUndoGroup?.takeIf { it == id } ?: id.also { lastUndoGroup = it }
+    }
 
     suspend fun readText(file: VirtualFile): String = readAction { ToolSupport.document(file).text }
 

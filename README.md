@@ -205,7 +205,7 @@ Hostnamens lässt sich nicht abschalten. Weiterleitungen werden nicht verfolgt (
 
 ## Sicherheit
 
-- Zugriffe nur innerhalb des Projektordners; Pfade werden normalisiert und gegen Symlinks/Junctions,
+- Zugriffe nur innerhalb des Projektordners; Pfade werden normalisiert und gegen Symlinks/Junctions, 8.3-Kurznamen,
   UNC-Pfade, Alternate Data Streams und reservierte Gerätenamen geprüft.
 - **Deny-Liste** (gitignore-Syntax, global + pro Projekt), z. B. `.env`, `*.pem`, `*.key`, `secrets/`.
   Gesperrte Dateien sind für das Modell weder lesbar noch in Suchergebnissen sichtbar; im Commit-Diff
@@ -226,7 +226,7 @@ Hostnamens lässt sich nicht abschalten. Weiterleitungen werden nicht verfolgt (
   immer nur lesend, können nicht nachfragen und keine weiteren Sub-Agenten starten; die Sperre greift bei der Ausführung.
 - MCP-Server: nur vom Nutzer eingetragene HTTP(S)-Endpunkte (keine Projektdatei kann Server hinzufügen),
   Ergebnisse gelten für das Modell als Daten, nicht als Anweisungen; schreibende MCP-Tools nur im Code-Modus und
-  standardmäßig mit Bestätigung samt Argumenten.
+  standardmäßig mit Bestätigung; der Dialog zeigt alle Argumente ungekürzt.
 
 ### Minimal-invasiver Betrieb
 

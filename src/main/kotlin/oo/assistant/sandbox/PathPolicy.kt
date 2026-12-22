@@ -43,11 +43,28 @@ class PathPolicy(
     fun resolveForWrite(input: String): Path {
         val path = resolveForRead(input)
         val rel = relative(path)
-        if (rel.isEmpty()) throw AccessDeniedException("Der Projekt-Root selbst kann nicht beschrieben werden.")
-        if (denyWrite.matches(rel, Files.isDirectory(path))) {
-            throw AccessDeniedException("Schreibzugriff verweigert: '$rel' ist schreibgeschützt (Write-Deny-List).")
+        // Auch das tatsächliche Ziel prüfen: `GIT~1/hooks` (8.3-Kurzname) oder eine Junction im Projekt meinen `.git/hooks`.
+        val realRel = realRelative(path)
+        if (rel.isEmpty() || realRel.isEmpty()) throw AccessDeniedException("Der Projekt-Root selbst kann nicht beschrieben werden.")
+        val isDirectory = Files.isDirectory(path)
+        for (candidate in setOf(rel, realRel)) {
+            if (denyWrite.matches(candidate, isDirectory)) {
+                throw AccessDeniedException("Schreibzugriff verweigert: '$candidate' ist schreibgeschützt (Write-Deny-List).")
+            }
         }
         return path
+    }
+
+    /**
+     * Pfad des tatsächlichen Ziels relativ zum Root: 8.3-Kurznamen, Symlinks und Junctions sind aufgelöst, noch nicht
+     * existierende Segmente angehängt. Wirft [AccessDeniedException], wenn das Ziel außerhalb des Projekts liegt.
+     */
+    fun realRelative(path: Path): String {
+        val real = realTarget(path.toAbsolutePath().normalize())
+        if (!real.startsWith(realRoot)) {
+            throw AccessDeniedException("Zugriff verweigert: Pfad verweist (Symlink/Junction) aus dem Projektordner heraus.")
+        }
+        return realRoot.relativize(real).toString().replace('\\', '/')
     }
 
     /**
@@ -104,27 +121,26 @@ class PathPolicy(
         for (segment in rel) {
             checkSegment(segment.toString())
         }
-        // Symlinks / Junctions: nächster existierender Vorfahr muss real im Root liegen.
-        var existing: Path? = normalized
-        while (existing != null && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) existing = existing.parent
-        if (existing != null) {
-            val real = try {
-                existing.toRealPath()
-            } catch (_: IOException) {
-                existing
-            }
-            if (!real.startsWith(realRoot)) {
-                throw AccessDeniedException("Zugriff verweigert: Pfad verweist (Symlink/Junction) aus dem Projektordner heraus.")
-            }
-            // Deny-List auch gegen den realen Pfad prüfen (8.3-Kurznamen, Groß-/Kleinschreibung).
-            if (real != existing) {
-                val realRel = realRoot.relativize(real).toString().replace('\\', '/')
-                if (realRel.isNotEmpty() && denyRead.matches(realRel, Files.isDirectory(real))) {
-                    throw AccessDeniedException("Zugriff verweigert: '$realRel' ist durch die Deny-List gesperrt.")
-                }
-            }
+        // Symlinks / Junctions: das tatsächliche Ziel muss im Root liegen; Deny-List auch dagegen prüfen (8.3-Kurznamen).
+        val realRel = realRelative(normalized)
+        if (realRel.isNotEmpty() && denyRead.matches(realRel, Files.isDirectory(normalized))) {
+            throw AccessDeniedException("Zugriff verweigert: '$realRel' ist durch die Deny-List gesperrt.")
         }
         return normalized
+    }
+
+    /** Nächster existierender Vorfahr von [normalized] aufgelöst, plus die noch nicht existierenden Segmente. */
+    private fun realTarget(normalized: Path): Path {
+        var existing: Path? = normalized
+        while (existing != null && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) existing = existing.parent
+        if (existing == null) return normalized
+        val real = try {
+            existing.toRealPath()
+        } catch (_: IOException) {
+            // Verwaister Symlink: Ziel aus dem Link-Text
+            if (Files.isSymbolicLink(existing)) realOfLink(existing) ?: existing else existing
+        }
+        return real.resolve(existing.relativize(normalized)).normalize()
     }
 
     /**

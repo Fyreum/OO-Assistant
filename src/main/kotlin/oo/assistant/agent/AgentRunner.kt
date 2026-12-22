@@ -31,6 +31,7 @@ import oo.assistant.llm.ModelInfo
 import oo.assistant.llm.ReasoningSupport
 import oo.assistant.llm.StreamAccumulator
 import oo.assistant.llm.ThinkingClock
+import oo.assistant.llm.ToolArguments
 import oo.assistant.llm.ToolCall
 import oo.assistant.sandbox.AccessDeniedException
 import oo.assistant.sandbox.ProjectSandbox
@@ -43,6 +44,7 @@ import oo.assistant.tools.ToolContext
 import oo.assistant.tools.ToolRegistry
 import oo.assistant.tools.ToolResult
 import oo.assistant.tools.ToolSupport
+import oo.assistant.ui.ToolConfirmDialog
 
 /** Schnittstelle zum ChatService (Verlauf + UI-Ereignisse). */
 interface RunHost {
@@ -131,13 +133,49 @@ class AgentRunner(
         val sandbox = ProjectSandbox.get(project)
         // Regeln mit Dateimuster: einmal pro Lauf laden (der Agent kann .oo-assistant/ nicht ändern)
         val fileRules = RulesLoader.load(project).scoped.filter { it.apply == RuleApply.FILES }
-        var pendingCalls: List<ToolCall> = emptyList()
+        var pending: ToolBatch? = null
         val overhead = ContextManager.overheadTokens(conversation.frozenContext, toolDefinitions)
         val maxOutput = catalog.maxOutputTokens(model)
         val window = ContextManager.Window(maxInput, maxOutput)
         var compactionFailures = 0
         var overflowRetried = false
         val maxIterations = options.maxIterations ?: settings.maxIterations
+        val injected = HashSet<String>()
+
+        /** Fertige, noch nicht gespeicherte Ergebnisse in Aufrufreihenfolge anhängen; unfertige mit [unfinished]. */
+        fun appendResults(batch: ToolBatch, unfinished: (ToolBatch.Call) -> String) {
+            if (fileRules.isNotEmpty()) injected += RuleInjection.injectedNames(conversation)
+            while (batch.appended < batch.calls.size) {
+                val item = batch.calls[batch.appended]
+                val call = item.call
+                val result = item.result
+                val message = if (result != null) {
+                    val rules = if (fileRules.isEmpty() || result.isError) "" else rulesFor(call, fileRules, injected, sandbox)
+                    ChatMessage(
+                        Role.TOOL, content = result.text + rules, toolCallId = call.id, toolName = call.name,
+                        isError = result.isError, runId = runId, subagents = result.subagents,
+                    )
+                } else {
+                    // Gelesenes, das nicht im Verlauf steht, darf später nicht als „siehe dort“ referenziert werden
+                    readCache.forget(item.number)
+                    ChatMessage(
+                        Role.TOOL, content = unfinished(item), toolCallId = call.id, toolName = call.name,
+                        isError = true, runId = runId, subagents = abortedSubagents.remove(call.id).orEmpty(),
+                    )
+                }
+                batch.appended++
+                host.append(message)
+            }
+        }
+
+        /** Lauf endet vorzeitig: offene Tool-Aufrufe beantworten (jeder braucht ein Ergebnis im Verlauf). */
+        fun closePending(reason: String) {
+            appendResults(pending ?: return) { item ->
+                if (item.writing) "$reason $PARTIAL_WRITE_HINT" else reason
+            }
+            pending = null
+        }
+
         /** Schrittlimit erreicht, Abschlussantwort ohne Tools angefordert ([RunOptions.wrapUpPrompt]). */
         var wrappingUp = false
 
@@ -226,24 +264,26 @@ class AgentRunner(
                 // Endstand nachreichen, falls das letzte Delta in die Drosselung fiel
                 if (streamed.length + reasoning.length != emittedLength) emitDelta()
                 previousBreakpoint = built.lastMessageIndex
-                // Am Ausgabelimit abgeschnittene Tool-Calls: nicht ausführen und durch "{}" ersetzen,
-                // damit der Verlauf beim nächsten Request gültiges JSON enthält
+                // Tool-Calls mit unvollständigem oder ungültigem JSON: nicht ausführen und durch "{}" ersetzen,
+                // damit der Verlauf bei allen weiteren Requests gültiges JSON enthält
                 val outputLimitHit = result.finishReason == "length"
-                val truncatedIds = if (outputLimitHit) {
-                    result.toolCalls.filterNot { isCompleteArguments(it.arguments) }.map { it.id }.toSet()
-                } else {
-                    emptySet()
+                val baseNumber = conversation.messages.count { it.role == Role.TOOL }
+                val batch = ToolBatch(result.toolCalls.mapIndexed { i, call ->
+                    val arguments = ToolArguments.normalize(call.arguments)
+                    ToolBatch.Call(call.copy(arguments = arguments ?: ToolArguments.EMPTY), baseNumber + i + 1, valid = arguments != null)
+                })
+                val toolCalls = batch.calls.map { it.call }
+                batch.calls.count { !it.valid }.takeIf { it > 0 }?.let {
+                    LOG.info("$it Tool-Call(s) mit ungültigen Argumenten (finish_reason ${result.finishReason}, Ausgabelimit $maxOutput)")
                 }
-                val toolCalls = result.toolCalls.map { if (it.id in truncatedIds) it.copy(arguments = "{}") else it }
-                if (truncatedIds.isNotEmpty()) LOG.info("Ausgabelimit ($maxOutput) erreicht, ${truncatedIds.size} Tool-Call(s) abgeschnitten")
                 val assistant = ChatMessage(
                     Role.ASSISTANT, content = result.content, toolCalls = toolCalls, runId = runId, mode = mode,
                     thinkingBlocks = result.thinkingBlocks,
                     reasoning = result.reasoning.takeIf { it.isNotBlank() },
                     reasoningMs = reasoningMs,
                 )
-                pendingCalls = toolCalls
                 host.append(assistant)
+                pending = batch
                 result.usage?.let { usage ->
                     conversation.usage = conversation.usage + usage
                     conversation.lastPromptTokens = usage.promptTokens + usage.completionTokens
@@ -259,34 +299,25 @@ class AgentRunner(
                 }
                 if (wrappingUp) {
                     // Trotz tool_choice "none" Tool-Aufrufe: nicht mehr ausführen, Lauf beenden
-                    answerPending(toolCalls, runId, "Nicht ausgeführt: Schrittbudget erschöpft.")
-                    pendingCalls = emptyList()
+                    closePending("Nicht ausgeführt: Schrittbudget erschöpft.")
                     host.append(ChatMessage(Role.NOTICE, content = "Schrittbudget erschöpft, keine Abschlussantwort erhalten.", runId = runId, isError = true))
                     break
                 }
 
-                val results = executeToolCalls(toolCalls, toolsByName, runId, changes, sandbox, truncatedIds, maxOutput)
-                val injected = if (fileRules.isEmpty()) mutableSetOf() else RuleInjection.injectedNames(conversation).toMutableSet()
-                for ((call, toolResult) in results) {
-                    val rules = if (fileRules.isEmpty() || toolResult.isError) "" else rulesFor(call, fileRules, injected, sandbox)
-                    host.append(ChatMessage(
-                        Role.TOOL, content = toolResult.text + rules, toolCallId = call.id, toolName = call.name,
-                        isError = toolResult.isError, runId = runId, subagents = toolResult.subagents,
-                    ))
-                }
-                pendingCalls = emptyList()
+                executeToolCalls(batch, toolsByName, runId, changes, sandbox, invalidArgumentsMessage(outputLimitHit, maxOutput))
+                closePending("Nicht ausgeführt.")
                 host.persist()
             }
         } catch (e: CancellationException) {
-            answerPending(pendingCalls, runId, "Abgebrochen durch Nutzer.")
+            closePending("Abgebrochen durch Nutzer.")
             host.append(ChatMessage(Role.NOTICE, content = "Abgebrochen.", runId = runId))
             throw e
         } catch (e: LlmException) {
-            answerPending(pendingCalls, runId, "Nicht ausgeführt.")
+            closePending("Nicht ausgeführt.")
             host.append(ChatMessage(Role.NOTICE, content = e.message, runId = runId, isError = true))
         } catch (e: Exception) {
             LOG.warn("Agentenlauf fehlgeschlagen", e)
-            answerPending(pendingCalls, runId, "Nicht ausgeführt.")
+            closePending("Nicht ausgeführt.")
             host.append(ChatMessage(Role.NOTICE, content = "Interner Fehler: ${e.message ?: e.javaClass.simpleName}", runId = runId, isError = true))
         } finally {
             withContext(kotlinx.coroutines.NonCancellable) {
@@ -310,69 +341,76 @@ class AgentRunner(
         }))
     }
 
-    private fun answerPending(calls: List<ToolCall>, runId: Int, text: String) {
-        if (calls.isEmpty()) return
-        val answered = conversation.messages.filter { it.role == Role.TOOL }.mapNotNull { it.toolCallId }.toSet()
-        for (call in calls) {
-            if (call.id !in answered) {
-                host.append(ChatMessage(
-                    Role.TOOL, content = text, toolCallId = call.id, toolName = call.name, isError = true, runId = runId,
-                    subagents = abortedSubagents.remove(call.id).orEmpty(),
-                ))
-            }
+    /**
+     * Tool-Aufrufe einer Antwort mit ihren bisherigen Ergebnissen. Bricht der Lauf mittendrin ab, bleiben fertige
+     * Ergebnisse so erhalten – das Modell hielte erledigte Änderungen sonst für nicht ausgeführt.
+     */
+    private class ToolBatch(val calls: List<Call>) {
+        class Call(
+            val call: ToolCall,
+            /** Laufende Nummer im Chat (`[#n]`). */
+            val number: Int,
+            /** Argumente sind ein vollständiges JSON-Objekt. */
+            val valid: Boolean,
+        ) {
+            @Volatile var result: ToolResult? = null
+            /** Schreibendes Tool wurde gestartet (Änderung bei Abbruch evtl. schon ausgeführt). */
+            @Volatile var writing: Boolean = false
         }
+
+        /** So viele Ergebnisse stehen bereits im Verlauf. */
+        var appended = 0
     }
 
-    /** Aufeinanderfolgende lesende Calls laufen parallel, schreibende strikt sequenziell. */
+    private fun invalidArgumentsMessage(outputLimitHit: Boolean, maxOutput: Int): String = if (outputLimitHit) {
+        "Nicht ausgeführt: Deine Antwort wurde am Ausgabelimit ($maxOutput Tokens) abgeschnitten, " +
+            "die Argumente dieses Aufrufs sind unvollständig. Teile die Änderung auf mehrere kleinere Aufrufe auf " +
+            "(z. B. mehrere edit_file mit kurzen Ausschnitten statt write_file mit der ganzen Datei) und " +
+            "schreibe weniger Text vor den Tool-Aufrufen."
+    } else {
+        "Nicht ausgeführt: Die Argumente dieses Aufrufs waren kein vollständiges, gültiges JSON-Objekt. " +
+            "Rufe das Tool erneut mit gültigen Argumenten auf."
+    }
+
+    /** Aufeinanderfolgende lesende Calls laufen parallel, schreibende strikt sequenziell; Ergebnisse landen in [batch]. */
     private suspend fun executeToolCalls(
-        calls: List<ToolCall>,
+        batch: ToolBatch,
         tools: Map<String, AgentTool>,
         runId: Int,
         changes: ChangeTracker,
         sandbox: ProjectSandbox,
-        truncatedIds: Set<String>,
-        maxOutput: Int,
-    ): List<Pair<ToolCall, ToolResult>> {
-        val baseNumber = conversation.messages.count { it.role == Role.TOOL }
-        val numbered = calls.mapIndexed { i, c -> Triple(c, baseNumber + i + 1, tools[c.name]) }
-        val results = arrayOfNulls<ToolResult>(calls.size)
+        invalidArguments: String,
+    ) {
+        fun isParallel(item: ToolBatch.Call) = item.valid && tools[item.call.name]?.access == ToolAccess.READ
+        val calls = batch.calls
         var i = 0
-        while (i < numbered.size) {
-            val (call, number, tool) = numbered[i]
-            if (call.id in truncatedIds) {
-                results[i] = finish(call, number, ToolResult.error(
-                    "Nicht ausgeführt: Deine Antwort wurde am Ausgabelimit ($maxOutput Tokens) abgeschnitten, " +
-                        "die Argumente dieses Aufrufs sind unvollständig. Teile die Änderung auf mehrere kleinere Aufrufe auf " +
-                        "(z. B. mehrere edit_file mit kurzen Ausschnitten statt write_file mit der ganzen Datei) und " +
-                        "schreibe weniger Text vor den Tool-Aufrufen.",
-                ))
+        while (i < calls.size) {
+            val item = calls[i]
+            if (!item.valid) {
+                item.result = finish(item.call, item.number, ToolResult.error(invalidArguments))
                 i++
-            } else if (tool != null && tool.access == ToolAccess.READ) {
-                var j = i
-                while (j < numbered.size && numbered[j].third?.access == ToolAccess.READ && numbered[j].first.id !in truncatedIds) j++
-                val batch = (i until j).toList()
+            } else if (isParallel(item)) {
+                val parallel = calls.drop(i).takeWhile(::isParallel)
                 coroutineScope {
-                    batch.map { idx ->
-                        async { results[idx] = executeOne(numbered[idx].first, numbered[idx].second, numbered[idx].third, runId, changes, sandbox) }
-                    }.awaitAll()
+                    parallel.map { async { it.result = executeOne(it, tools[it.call.name], runId, changes, sandbox) } }.awaitAll()
                 }
-                i = j
+                i += parallel.size
             } else {
-                results[i] = executeOne(numbered[i].first, numbered[i].second, tool, runId, changes, sandbox)
+                item.result = executeOne(item, tools[item.call.name], runId, changes, sandbox)
                 i++
             }
         }
-        return calls.indices.map { calls[it] to results[it]!! }
     }
 
     private suspend fun executeOne(
-        call: ToolCall,
-        number: Int,
+        item: ToolBatch.Call,
         tool: AgentTool?,
         runId: Int,
         changes: ChangeTracker,
         sandbox: ProjectSandbox,
     ): ToolResult {
+        val call = item.call
+        val number = item.number
         val args: JsonObject = try {
             StreamAccumulator.json.parseToJsonElement(call.arguments.ifBlank { "{}" }).jsonObject
         } catch (e: Exception) {
@@ -391,11 +429,12 @@ class AgentRunner(
         }
         val runClient = client
         val label = options.changeLabel
+        val asking = label?.let { "Sub-Agent „$it“: " }.orEmpty()
         val ctx = ToolContext(
             project = project, sandbox = sandbox, changes = changes, runId = options.changeRunId ?: runId,
             conversationId = options.changeConversationId ?: conversation.id,
             settings = settings, readCache = readCache, callNumber = number,
-            confirm = if (label == null) ::confirm else ({ confirm("Sub-Agent „$label“: $it") }),
+            confirm = { confirm(asking + it) },
             askUser = { host.askUser(it) },
             callId = call.id,
             subagents = if (tool.access == ToolAccess.DELEGATE && runClient != null) {
@@ -406,7 +445,11 @@ class AgentRunner(
             writeScope = options.writeScope,
             changeLabel = label,
             onWrite = options.onWrite,
+            confirmDetails = { message, details ->
+                withContext(Dispatchers.EDT) { ToolConfirmDialog(project, asking + message, details).showAndGet() }
+            },
         )
+        item.writing = tool.access == ToolAccess.WRITE
         val result = try {
             tool.execute(ctx, args)
         } catch (e: CancellationException) {
@@ -461,10 +504,6 @@ class AgentRunner(
         return "\n\nProject rules for this path (follow them for all work on matching files):\n" + RuleInjection.renderAll(matching)
     }
 
-    /** Vollständig gestreamte Argumente sind ein JSON-Objekt; ein am Limit abgeschnittenes Präfix nie. */
-    private fun isCompleteArguments(arguments: String): Boolean =
-        arguments.isNotBlank() && runCatching { StreamAccumulator.json.parseToJsonElement(arguments) is JsonObject }.getOrDefault(false)
-
     private fun finish(call: ToolCall, number: Int, result: ToolResult, tool: AgentTool? = null): ToolResult {
         val limit = tool?.maxResultChars(settings) ?: (settings.maxToolResultChars + 2000)
         val text = "[#$number] " + ToolSupport.truncate(result.text, limit)
@@ -480,6 +519,8 @@ class AgentRunner(
     companion object {
         private val LOG = logger<AgentRunner>()
         private const val MCP_WAIT_MS = 15_000L
+        private const val PARTIAL_WRITE_HINT =
+            "Die Änderung kann bereits ganz oder teilweise ausgeführt sein – vor weiteren Änderungen den aktuellen Stand prüfen."
         /** Höchstens alle 50 ms ein StreamDelta-Event. */
         private const val STREAM_EMIT_INTERVAL_NANOS = 50_000_000L
         /** Argumente, die bei Tools einen Dateipfad enthalten (für Regeln mit Dateimuster). */

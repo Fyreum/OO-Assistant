@@ -218,7 +218,8 @@ object SubagentReports {
 
     private const val INCOMPLETE_MARK = ", INCOMPLETE"
     private const val NO_REPORT = "No report."
-    private val HEADER = Regex("""^Reports of (\d+) subagent""")
+    /** Im Verlauf steht vor dem Text die Nummer des Tool-Aufrufs (`[#3] `). */
+    private val HEADER = Regex("""^(?:\[#\d+] )?Reports of (\d+) subagent""")
 
     /** Kurzfassung für die Tool-Karte; mit [durationMs] (> 0) samt Gesamtdauer des Aufrufs. */
     fun summary(results: List<SubagentResult>, durationMs: Long = 0): String =

@@ -1,7 +1,6 @@
 package oo.assistant.agent
 
 import com.intellij.openapi.application.readAction
-import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtilCore
@@ -16,6 +15,7 @@ import oo.assistant.llm.StreamAccumulator
 import oo.assistant.sandbox.AccessDeniedException
 import oo.assistant.sandbox.ProjectSandbox
 import oo.assistant.settings.ProjectAssistantSettings
+import oo.assistant.tools.ToolSupport
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -210,7 +210,7 @@ object RulesLoader {
     }
 
     private fun readText(file: VirtualFile): String? = try {
-        FileDocumentManager.getInstance().getCachedDocument(file)?.text ?: VfsUtilCore.loadText(file)
+        ToolSupport.text(file)
     } catch (_: Exception) {
         null
     }
@@ -279,14 +279,15 @@ object ProjectContextBuilder {
                     .joinToString(", ") { if (it.isDirectory) it.name + "/" else it.name }
             }
             sb.append("Top-level entries: ").append(topLevel).append('\n')
-            composerInfo(root)?.let { sb.append(it) }
-            packageJsonInfo(root)?.let { sb.append(it) }
+            // Auch diese Dateien können gesperrt sein (Deny-Liste, .aiignore) oder per Symlink aus dem Projekt zeigen
+            fun readable(name: String) = root.findChild(name)?.takeIf { sandbox.isReadAllowed(it) }
+            readable("composer.json")?.let { composerInfo(it) }?.let { sb.append(it) }
+            readable("package.json")?.let { packageJsonInfo(it) }?.let { sb.append(it) }
         }
         return sb.toString().trim()
     }
 
-    private suspend fun composerInfo(root: VirtualFile): String? {
-        val file = root.findChild("composer.json") ?: return null
+    private suspend fun composerInfo(file: VirtualFile): String? {
         val obj = parse(file) ?: return null
         val sb = StringBuilder("composer.json:")
         (obj["name"] as? JsonPrimitive)?.contentOrNull?.let { sb.append(" name=").append(it) }
@@ -300,8 +301,7 @@ object ProjectContextBuilder {
         return sb.append('\n').toString()
     }
 
-    private suspend fun packageJsonInfo(root: VirtualFile): String? {
-        val file = root.findChild("package.json") ?: return null
+    private suspend fun packageJsonInfo(file: VirtualFile): String? {
         val obj = parse(file) ?: return null
         val deps = ((obj["dependencies"] as? JsonObject)?.keys.orEmpty() + (obj["devDependencies"] as? JsonObject)?.keys.orEmpty()).take(40)
         return if (deps.isEmpty()) null else "package.json dependencies: ${deps.joinToString(", ")}\n"

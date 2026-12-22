@@ -16,15 +16,13 @@ import com.intellij.openapi.vcs.checkin.CommitProblemWithDetails
 import com.intellij.openapi.vcs.ui.RefreshableOnComponent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import oo.assistant.agent.Prompts
 import oo.assistant.agent.RulesLoader
 import oo.assistant.chat.ChatService
 import oo.assistant.chat.PromptLibrary
 import oo.assistant.llm.LiteLlmClient
-import oo.assistant.llm.ModelCatalog
+import oo.assistant.llm.LlmException
+import oo.assistant.llm.UtilityRequest
 import oo.assistant.settings.AssistantSettings
 import oo.assistant.ui.ChatToolWindowFactory
 
@@ -61,20 +59,13 @@ class CommitReviewCheck(private val project: Project) : CheckinHandler(), Commit
         return try {
             val diff = DiffCollector.collect(project, changes)
             val rules = RulesLoader.load(project).text
-            val body = buildJsonObject {
-                put("model", model)
-                put("messages", JsonArray(listOf(
-                    buildJsonObject { put("role", "system"); put("content", Prompts.commitReview(rules)) },
-                    buildJsonObject {
-                        put("role", "user")
-                        put("content", "Commit message:\n${commitInfo.commitMessage.trim().ifEmpty { "(empty)" }}\n\n$diff")
-                    },
-                )))
-                put("max_tokens", minOf(MAX_TOKENS, ModelCatalog.get().maxOutputTokens(model)))
-            }
+            val body = UtilityRequest.body(
+                model, Prompts.commitReview(rules),
+                "Commit message:\n${commitInfo.commitMessage.trim().ifEmpty { "(empty)" }}\n\n$diff", MAX_TOKENS,
+            )
             val client = withContext(Dispatchers.IO) { LiteLlmClient.fromSettings() }
-            val answer = client.streamChat(body).content.trim()
-            val findings = CommitReviewResult.findings(answer) ?: return null
+            val result = client.streamChat(body)
+            val findings = CommitReviewResult.evaluate(result.content, truncated = result.finishReason == "length") ?: return null
             ReviewProblem(findings, diffAttachment("Commit-Auswahl, ${changes.size} Datei(en)", diff), model)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -123,12 +114,27 @@ class CommitReviewCheck(private val project: Project) : CheckinHandler(), Commit
 
     private companion object {
         val LOG = logger<CommitReviewCheck>()
-        const val MAX_TOKENS = 4_000
+        /** Einschließlich Denk-Tokens. */
+        const val MAX_TOKENS = 16_000
     }
 }
 
 /** Auswertung der Antwort: `OK` = keine Befunde, sonst `ISSUES` und eine Markdown-Liste. */
 object CommitReviewResult {
+    /**
+     * Wie [findings], aber eine leere oder ohne Befund abgeschnittene Antwort ([truncated] = Ausgabelimit erreicht) gilt
+     * nicht als „nichts gefunden“, sondern wirft eine [LlmException]: Geprüft wurde dann nichts.
+     */
+    fun evaluate(answer: String, truncated: Boolean): String? {
+        val findings = findings(answer)
+        if (truncated) {
+            return findings?.plus("\n\n*Die Antwort wurde am Ausgabelimit abgeschnitten – die Liste ist möglicherweise unvollständig.*")
+                ?: throw LlmException("Ausgabelimit erreicht, bevor ein Ergebnis vorlag.")
+        }
+        if (answer.isBlank()) throw LlmException("Das Modell hat eine leere Antwort geliefert.")
+        return findings
+    }
+
     /** Befunde als Markdown; `null`, wenn das Modell nichts Relevantes gefunden hat. */
     fun findings(answer: String): String? {
         val text = answer.trim().removePrefix("```").removeSuffix("```").trim()
