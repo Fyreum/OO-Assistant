@@ -41,6 +41,25 @@ class ModelCostsTest {
     }
 
     @Test
+    fun `price exactly at a stored threshold reaches the tier`() {
+        for (price in listOf(4.4, 8.1, 0.3, 12.7)) {
+            val from = ModelCosts.threshold(price.toFloat())
+            assertEquals(price, from, 0.0)
+            assertEquals(CostTier.MEDIUM, ModelCosts.tier("x", priced(1.0, price), from, 100.0))
+            assertEquals(CostTier.HIGH, ModelCosts.tier("x", priced(1.0, price), 0.1, from))
+        }
+        assertEquals(CostTier.LOW, ModelCosts.tier("x", priced(1.0, 4.39), 4.4, 100.0))
+    }
+
+    @Test
+    fun `input price is extrapolated per model family`() {
+        assertEquals(10.0, ModelCosts.outputPerMillion("gpt-5", priced(1.25, null))!!, 1e-9)
+        assertEquals(CostTier.MEDIUM, tier("gpt-5", priced(1.25, null)))
+        assertEquals(CostTier.MEDIUM, tier("alias", priced(1.25, null, underlying = "gemini/gemini-2.5-pro")))
+        assertEquals(15.0, ModelCosts.outputPerMillion("claude-sonnet-4-6", priced(3.0, null))!!, 1e-9)
+    }
+
+    @Test
     fun `falls back to model family without price`() {
         assertEquals(CostTier.LOW, tier("claude-haiku-4-5"))
         assertEquals(CostTier.MEDIUM, tier("claude-sonnet-5-5"))
@@ -66,6 +85,11 @@ class ModelCostsTest {
         assertFalse(ReasoningSupport.omitsThinkingByDefault("claude-sonnet-4-6"))
         assertFalse(ReasoningSupport.omitsThinkingByDefault("claude-haiku-4-5"))
         assertFalse(ReasoningSupport.omitsThinkingByDefault("claude-opus-4-20250514"))
+        // Datum hinter dem Familiennamen ist keine Version
+        assertFalse(ReasoningSupport.omitsThinkingByDefault("claude-3-7-sonnet-20250219"))
+        assertFalse(ReasoningSupport.omitsThinkingByDefault("claude-3-5-haiku-20241022"))
+        assertFalse(ReasoningSupport.omitsThinkingByDefault("claude-4-opus-20250514"))
+        assertTrue(ReasoningSupport.omitsThinkingByDefault("claude-opus-5-20260101"))
         assertFalse(ReasoningSupport.omitsThinkingByDefault("gpt-5"))
         assertFalse(ReasoningSupport.omitsThinkingByDefault("sonnet"))
     }

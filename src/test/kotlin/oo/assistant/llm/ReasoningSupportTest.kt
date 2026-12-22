@@ -9,9 +9,44 @@ import oo.assistant.llm.ReasoningEffort.MINIMAL
 import oo.assistant.llm.ReasoningEffort.NONE
 import oo.assistant.llm.ReasoningEffort.XHIGH
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReasoningSupportTest {
+    private fun routed(underlying: String?, reasoning: Boolean? = null) =
+        ModelInfo("alias", null, null, null, null, supportsReasoning = reasoning, underlyingModel = underlying)
+
+    @Test
+    fun `thinking summary is only requested when the model thinks anyway`() {
+        // Opus 4.7/4.8 denken ohne Angabe nicht nach: „Standard“ darf es nicht einschalten
+        assertFalse(ReasoningSupport.requestsThinkingSummary("claude-opus-4-8", null, null))
+        assertTrue(ReasoningSupport.requestsThinkingSummary("claude-opus-4-8", null, "high"))
+        assertFalse(ReasoningSupport.requestsThinkingSummary("claude-opus-4-8", null, "none"))
+        assertTrue(ReasoningSupport.requestsThinkingSummary("claude-opus-5-6", null, null))
+        assertTrue(ReasoningSupport.requestsThinkingSummary("claude-fable-5-2", null, null))
+        assertFalse(ReasoningSupport.requestsThinkingSummary("claude-opus-5-6", routed(null, reasoning = false), null))
+    }
+
+    @Test
+    fun `known underlying model overrules the alias`() {
+        assertFalse(ReasoningSupport.requestsThinkingSummary("claude-opus-5", routed("anthropic/claude-opus-4-5"), "high"))
+        assertFalse(ReasoningSupport.requestsThinkingSummary("claude-opus-5", routed("openai/gpt-5.1"), "high"))
+        assertTrue(ReasoningSupport.requestsThinkingSummary("smart", routed("anthropic/claude-sonnet-5-6"), null))
+        // Nichtssagende ARN: Alias entscheidet
+        val arn = "bedrock/arn:aws:bedrock:eu-central-1:123456789012:application-inference-profile/ab12cd34"
+        assertTrue(ReasoningSupport.requestsThinkingSummary("claude-opus-5", routed(arn), null))
+    }
+
+    @Test
+    fun `thinking is expected for claude models that will think`() {
+        assertTrue(ReasoningSupport.expectsThinking("claude-opus-5-6", null, null))
+        assertFalse(ReasoningSupport.expectsThinking("claude-opus-4-8", null, null))
+        assertTrue(ReasoningSupport.expectsThinking("claude-sonnet-4-6", null, "medium"))
+        assertFalse(ReasoningSupport.expectsThinking("claude-sonnet-4-6", null, "none"))
+        assertFalse(ReasoningSupport.expectsThinking("gpt-5.1", null, "high"))
+    }
+
     private fun info(
         reasoning: Boolean? = null,
         flags: Map<ReasoningEffort, Boolean> = emptyMap(),

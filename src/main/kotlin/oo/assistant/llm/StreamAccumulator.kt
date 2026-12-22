@@ -28,6 +28,14 @@ class StreamAccumulator {
     /** Gedankengang-Text des zuletzt verarbeiteten Chunks (null = keiner). */
     var lastReasoningDelta: String? = null
         private set
+    /** Der zuletzt verarbeitete Chunk gehört zum Gedankengang (auch ohne lesbaren Text, z. B. nur Signatur). */
+    var lastWasThinking: Boolean = false
+        private set
+    /** Der zuletzt verarbeitete Chunk enthält (einen Teil von) Tool-Aufrufen. */
+    var lastWasToolCall: Boolean = false
+        private set
+    /** Thinking-Block abgeschlossen: weiterer Gedankengang beginnt einen neuen Absatz. */
+    private var reasoningBlockEnded = false
     var done: Boolean = false
         private set
 
@@ -47,7 +55,7 @@ class StreamAccumulator {
      * @return neuer Text-Delta (für Live-Anzeige) oder null.
      */
     fun acceptLine(line: String): String? {
-        lastReasoningDelta = null
+        resetLast()
         if (!line.startsWith("data:")) return null
         val data = line.removePrefix("data:").trim()
         if (data.isEmpty()) return null
@@ -63,8 +71,14 @@ class StreamAccumulator {
         return acceptChunk(obj)
     }
 
-    fun acceptChunk(obj: JsonObject): String? {
+    private fun resetLast() {
         lastReasoningDelta = null
+        lastWasThinking = false
+        lastWasToolCall = false
+    }
+
+    fun acceptChunk(obj: JsonObject): String? {
+        resetLast()
         (obj["error"] as? JsonObject)?.let { err ->
             throw LlmException("Fehler im Stream: " + (err.str("message") ?: err.toString()))
         }
@@ -75,6 +89,7 @@ class StreamAccumulator {
         val delta = choice["delta"] as? JsonObject ?: (choice["message"] as? JsonObject) ?: return null
         (delta["tool_calls"] as? JsonArray)?.forEachIndexed { pos, el ->
             val tc = el as? JsonObject ?: return@forEachIndexed
+            lastWasToolCall = true
             val index = (tc["index"] as? JsonPrimitive)?.intOrNull ?: pos
             val id = tc.str("id")?.takeIf { it.isNotEmpty() }
             // Manche Provider (z. B. Gemini über LiteLLM) senden parallele Calls alle mit index 0:
@@ -92,17 +107,21 @@ class StreamAccumulator {
                 fn.str("arguments")?.let { partial.arguments.append(it) }
             }
         }
-        val blocks = delta["thinking_blocks"] as? JsonArray
-        blocks?.forEach { acceptThinking(it as? JsonObject ?: return@forEach) }
+        val blocks = (delta["thinking_blocks"] as? JsonArray)?.filterIsInstance<JsonObject>().orEmpty()
+        blocks.forEach { if (acceptThinking(it)) lastWasThinking = true }
         // LiteLLM liefert den Gedankengang als `reasoning_content` (alle Provider) und bei Anthropic zusätzlich in den
         // Thinking-Blöcken – je Chunk nur eine Quelle verwenden, sonst stünde der Text doppelt da
         val reasoningText = (delta.str("reasoning_content") ?: delta.str("reasoning"))?.takeIf { it.isNotEmpty() }
-            ?: blocks?.mapNotNull { (it as? JsonObject)?.takeIf { b -> b.str("type") != "redacted_thinking" }?.str("thinking") }
-                ?.joinToString("")?.takeIf { it.isNotEmpty() }
+            ?: blocks.filter { it.str("type") != "redacted_thinking" }.mapNotNull { it.str("thinking") }
+                .joinToString("").takeIf { it.isNotEmpty() }
         if (reasoningText != null) {
-            reasoning.append(reasoningText)
-            lastReasoningDelta = reasoningText
+            val separated = if (reasoningBlockEnded && reasoning.isNotEmpty()) "\n\n" + reasoningText else reasoningText
+            reasoningBlockEnded = false
+            reasoning.append(separated)
+            lastReasoningDelta = separated
+            lastWasThinking = true
         }
+        if (blocks.any { it.str("type") == "redacted_thinking" || !it.str("signature").isNullOrEmpty() }) reasoningBlockEnded = true
         val text = delta.str("content")
         if (!text.isNullOrEmpty()) {
             content.append(text)
@@ -125,20 +144,22 @@ class StreamAccumulator {
     /**
      * LiteLLM streamt Thinking-Blöcke stückweise (Text-Deltas, am Ende die Signatur).
      * Ein Block ist abgeschlossen, sobald er eine Signatur hat; danach beginnt ein neuer.
+     * @return false, wenn der Block (noch) nichts enthält.
      */
-    private fun acceptThinking(block: JsonObject) {
+    private fun acceptThinking(block: JsonObject): Boolean {
         val type = block.str("type") ?: "thinking"
         if (type == "redacted_thinking") {
             thinking += PartialThinking(type, data = block.str("data"))
-            return
+            return true
         }
         val text = block.str("thinking").orEmpty()
         val signature = block.str("signature")?.takeIf { it.isNotEmpty() }
-        if (text.isEmpty() && signature == null) return
+        if (text.isEmpty() && signature == null) return false
         val current = thinking.lastOrNull()?.takeIf { it.type == "thinking" && it.signature == null }
             ?: PartialThinking("thinking").also { thinking += it }
         current.text.append(text)
         if (signature != null) current.signature = signature
+        return true
     }
 
     fun result(): CompletionResult = CompletionResult(

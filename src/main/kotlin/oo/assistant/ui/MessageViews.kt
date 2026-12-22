@@ -12,6 +12,7 @@ import oo.assistant.chat.AttachmentRef
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.ChatMode
 import oo.assistant.chat.Compaction
+import oo.assistant.llm.ThinkingPhase
 import oo.assistant.llm.ToolCall
 import oo.assistant.tools.ToolResult
 import java.awt.BorderLayout
@@ -28,7 +29,8 @@ import javax.swing.SwingUtilities
 
 /** Nachricht mit Quelltext (Markdown bzw. Nutzertext) – Bezug für Zeilenangaben von Markierungen im Chat. */
 interface MessageSource {
-    val sourceText: String
+    /** null = Markierungen ohne Zeilenangabe. */
+    val sourceText: String?
 }
 
 /**
@@ -225,11 +227,20 @@ class ToolGroupView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.c
         border = JBUI.Borders.empty(0, ROW_INSET, ROW_INSET, ROW_INSET)
     }
     private val calls = LinkedHashMap<String, Entry>()
+    /** Alle Zeilen in Reihenfolge: Aufrufe und dazwischen liegende Gedankengänge. */
+    private val rows = mutableListOf<Row>()
     private var expanded = false
     private var stopped = false
 
+    /** Eine Zeile; ihre Ansicht entsteht erst beim Aufklappen. */
+    private sealed interface Row
+
+    private class ThinkingRow(val create: () -> ThinkingView) : Row {
+        var created = false
+    }
+
     /** Ein Aufruf: Daten immer, Zeile ([view]) erst nach dem Aufklappen. */
-    private class Entry(val call: ToolCall, val info: () -> Pair<String, Icon>) {
+    private class Entry(val call: ToolCall, val info: () -> Pair<String, Icon>) : Row {
         var result: ToolResult? = null
         var cancelled = false
         var view: ToolCallView? = null
@@ -256,8 +267,17 @@ class ToolGroupView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.c
         stopped = false
         val entry = Entry(call, info)
         calls[call.id] = entry
+        rows += entry
         if (expanded) createView(entry)
         updateHeader()
+        revalidateUp()
+    }
+
+    /** Gedankengang vor den nächsten Aufrufen (Antwort ohne Text) – als aufklappbare Zeile in der Karte. */
+    fun addThinking(create: () -> ThinkingView) {
+        val row = ThinkingRow(create)
+        rows += row
+        if (expanded) createView(row)
         revalidateUp()
     }
 
@@ -281,10 +301,20 @@ class ToolGroupView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.c
 
     internal fun toggleExpanded() {
         expanded = !expanded
-        if (expanded) calls.values.filter { it.view == null }.forEach { createView(it) }
+        if (expanded) rows.forEach { createView(it) }
         list.isVisible = expanded
         chevron.icon = if (expanded) AllIcons.General.ChevronDown else AllIcons.General.ChevronRight
         revalidateUp()
+    }
+
+    private fun createView(row: Row) {
+        when (row) {
+            is Entry -> if (row.view == null) createView(row)
+            is ThinkingRow -> if (!row.created) {
+                row.created = true
+                list.add(row.create())
+            }
+        }
     }
 
     private fun createView(entry: Entry) {
@@ -313,6 +343,25 @@ class ToolGroupView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.c
         repaint()
         (parent as? JComponent)?.revalidate()
     }
+}
+
+/**
+ * Räumt eine fertige Antwort ohne Text auf, damit aufeinanderfolgende Tool-Aufrufe in einer Karte bleiben: Ohne
+ * lesbaren Gedankengang entfällt [view]; sonst wandert er in die Tool-Karte direkt davor. Gibt es dort keine oder
+ * landen die Aufrufe nicht in einer Karte ([grouped] = false), bleibt [view] stehen.
+ */
+internal fun foldToolOnlyReply(project: Project, view: AssistantMessageView, message: ChatMessage, grouped: Boolean) {
+    if (!message.content.isNullOrBlank()) return
+    val container = view.parent ?: return
+    val hasCalls = message.toolCalls.isNotEmpty()
+    if (message.reasoning.isNullOrBlank() && (hasCalls || !message.hasThinking)) {
+        container.remove(view)
+        return
+    }
+    if (!hasCalls || !grouped) return
+    val group = container.components.lastOrNull { it.isVisible && it !== view } as? ToolGroupView ?: return
+    container.remove(view)
+    group.addThinking { ThinkingView(project).apply { finish(message.reasoning, message.reasoningMs) } }
 }
 
 /** Einrückung der Tool-Zeilen = Textanfang der Gruppen-Überschrift (Innenabstand + Chevron + Lücke). */
@@ -463,17 +512,22 @@ class AssistantMessageView(
     /** Hat einen sichtbaren Thinking-Abschnitt. */
     val hasThinking: Boolean get() = thinking?.isVisible == true
 
-    private fun thinkingView(): ThinkingView = thinking ?: ThinkingView().also {
+    private fun thinkingView(): ThinkingView = thinking ?: ThinkingView(project).also {
         thinking = it
         add(it, 0)
     }
 
-    /** Stream: bisheriger Gedankengang; das Modell denkt noch nach, solange keine Antwort ([markdown]) kommt. */
-    fun setReasoning(reasoning: String) {
-        if (reasoning.isEmpty() && thinking == null) return
-        thinkingView().update(reasoning, thinking = markdown.isEmpty())
-        isVisible = true
+    /** Stream: bisheriger Gedankengang (evtl. noch leer) und ob das Modell gerade nachdenkt. */
+    fun setReasoning(reasoning: String, phase: ThinkingPhase) {
+        if (phase == ThinkingPhase.NONE) removeThinking()
+        else thinkingView().update(reasoning, thinking = phase == ThinkingPhase.RUNNING)
+        isVisible = markdown.isNotBlank() || footer.isVisible || hasThinking
         revalidate()
+    }
+
+    private fun removeThinking() {
+        thinking?.let { remove(it) }
+        thinking = null
     }
 
     /** Lauf beendet bzw. Nachricht fertig: Shimmer stoppen. */
@@ -540,7 +594,7 @@ class AssistantMessageView(
     fun finish(message: ChatMessage) {
         setMarkdown(message.content.orEmpty())
         if (message.hasThinking) thinkingView().finish(message.reasoning, message.reasoningMs)
-        else thinking?.let { remove(it); thinking = null }
+        else removeThinking()
         footer.removeAll()
         if (message.mode == ChatMode.PLAN && message.toolCalls.isEmpty() && !message.content.isNullOrBlank() && onImplementPlan != null) {
             footer.add(FlatButton("Plan umsetzen", AllIcons.Actions.Execute, "Plan im Code-Modus umsetzen", surface = 0, filled = true) {

@@ -27,8 +27,10 @@ import oo.assistant.mcp.McpSettings
 import oo.assistant.llm.LiteLlmClient
 import oo.assistant.llm.LlmException
 import oo.assistant.llm.ModelCatalog
+import oo.assistant.llm.ModelInfo
 import oo.assistant.llm.ReasoningSupport
 import oo.assistant.llm.StreamAccumulator
+import oo.assistant.llm.ThinkingClock
 import oo.assistant.llm.ToolCall
 import oo.assistant.sandbox.AccessDeniedException
 import oo.assistant.sandbox.ProjectSandbox
@@ -124,6 +126,7 @@ class AgentRunner(
         val reasoningEffort = conversation.reasoningEffort
             .takeIf { catalog.models.isEmpty() || it in ReasoningSupport.levels(model, info) }
             ?.apiValue
+        val thinkingExpected = ReasoningSupport.expectsThinking(model, info, reasoningEffort)
         val changes = ChangeTracker.get(project)
         val sandbox = ProjectSandbox.get(project)
         // Regeln mit Dateimuster: einmal pro Lauf laden (der Agent kann .oo-assistant/ nicht ändern)
@@ -176,33 +179,36 @@ class AgentRunner(
                     toolChoice = if (wrappingUp) "none" else "auto",
                     cacheKey = options.cacheKey ?: conversation.id,
                 )
-                host.emit(AgentEvent.StreamStarted)
+                host.emit(AgentEvent.StreamStarted(thinkingExpected))
                 val streamed = StringBuilder()
                 val reasoning = StringBuilder()
-                val requestStart = System.nanoTime()
-                var lastReasoningNanos = 0L
-                var firstTextNanos = 0L
+                val clock = ThinkingClock()
                 // Gedrosselt: jedes Event kopiert den Gesamttext und landet im EDT – pro Delta wäre das O(n²)
                 var lastEmitNanos = System.nanoTime() - STREAM_EMIT_INTERVAL_NANOS
                 var emittedLength = 0
+                var emittedPhase = clock.phase(thinkingExpected)
+                fun emitDelta() {
+                    lastEmitNanos = System.nanoTime()
+                    emittedLength = streamed.length + reasoning.length
+                    emittedPhase = clock.phase(thinkingExpected)
+                    host.emit(AgentEvent.StreamDelta(streamed.toString(), reasoning.toString(), emittedPhase))
+                }
                 fun emitThrottled() {
-                    val now = System.nanoTime()
-                    if (now - lastEmitNanos >= STREAM_EMIT_INTERVAL_NANOS) {
-                        lastEmitNanos = now
-                        emittedLength = streamed.length + reasoning.length
-                        host.emit(AgentEvent.StreamDelta(streamed.toString(), reasoning.toString()))
-                    }
+                    if (System.nanoTime() - lastEmitNanos >= STREAM_EMIT_INTERVAL_NANOS) emitDelta()
                 }
                 val result = try {
                     client.streamChat(
-                        thinkingDisplay(built.body, info?.underlyingModel ?: model, reasoningEffort),
+                        thinkingDisplay(built.body, info, reasoningEffort),
                         onReasoningDelta = { delta ->
                             reasoning.append(delta)
-                            lastReasoningNanos = System.nanoTime()
                             emitThrottled()
                         },
+                        onActivity = { activity ->
+                            clock.on(activity)
+                            // Beginn und Ende des Nachdenkens sofort melden – ein Tool-Aufruf liefert sonst kein Delta
+                            if (clock.phase(thinkingExpected) != emittedPhase) emitDelta()
+                        },
                     ) { delta ->
-                        if (firstTextNanos == 0L) firstTextNanos = System.nanoTime()
                         streamed.append(delta)
                         emitThrottled()
                     }
@@ -215,16 +221,10 @@ class AgentRunner(
                     iteration--
                     continue
                 }
-                // Dauer des Nachdenkens: bis zum letzten Gedanken-Delta, ohne Text bis zum Beginn der Antwort bzw. Ende
-                val reasoningMs = if (result.thought) {
-                    val end = lastReasoningNanos.takeIf { it > 0 } ?: firstTextNanos.takeIf { it > 0 } ?: System.nanoTime()
-                    (end - requestStart) / 1_000_000
-                } else {
-                    null
-                }
+                val reasoningMs = if (result.thought) clock.elapsedMs else null
                 overflowRetried = false
                 // Endstand nachreichen, falls das letzte Delta in die Drosselung fiel
-                if (streamed.length + reasoning.length != emittedLength) host.emit(AgentEvent.StreamDelta(streamed.toString(), reasoning.toString()))
+                if (streamed.length + reasoning.length != emittedLength) emitDelta()
                 previousBreakpoint = built.lastMessageIndex
                 // Am Ausgabelimit abgeschnittene Tool-Calls: nicht ausführen und durch "{}" ersetzen,
                 // damit der Verlauf beim nächsten Request gültiges JSON enthält
@@ -298,11 +298,12 @@ class AgentRunner(
 
     /**
      * Fordert bei Claude-Modellen, die den Gedankengang sonst weglassen, dessen Zusammenfassung an
-     * (Einstellung „Anthropic: Gedankengang anfordern“). Ohne Reasoning-Stufe bzw. mit „Aus“ bleibt die Anfrage unverändert.
+     * (Einstellung „Anthropic: Gedankengang anfordern“). Denkt das Modell mit der gewählten Stufe gar nicht nach,
+     * bleibt die Anfrage unverändert (siehe [ReasoningSupport.requestsThinkingSummary]).
      */
-    private fun thinkingDisplay(body: JsonObject, modelName: String, reasoningEffort: String?): JsonObject {
-        if (!settings.requestThinkingSummary || reasoningEffort == "none" || "thinking" in body) return body
-        if (!ReasoningSupport.omitsThinkingByDefault(modelName) && !ReasoningSupport.omitsThinkingByDefault(model)) return body
+    private fun thinkingDisplay(body: JsonObject, info: ModelInfo?, reasoningEffort: String?): JsonObject {
+        if (!settings.requestThinkingSummary || "thinking" in body) return body
+        if (!ReasoningSupport.requestsThinkingSummary(model, info, reasoningEffort)) return body
         return JsonObject(body + ("thinking" to kotlinx.serialization.json.buildJsonObject {
             put("type", kotlinx.serialization.json.JsonPrimitive("adaptive"))
             put("display", kotlinx.serialization.json.JsonPrimitive("summarized"))

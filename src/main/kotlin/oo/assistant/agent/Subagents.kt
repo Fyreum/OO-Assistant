@@ -472,7 +472,7 @@ class SubagentLauncher(
                     progress.toolFinished(index)
                     forward(event)
                 }
-                AgentEvent.StreamStarted, is AgentEvent.StreamDelta -> forward(event)
+                is AgentEvent.StreamStarted, is AgentEvent.StreamDelta -> forward(event)
                 else -> {}
             }
         }

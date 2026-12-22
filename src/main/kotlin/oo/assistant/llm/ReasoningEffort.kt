@@ -79,6 +79,42 @@ object ReasoningSupport {
     }
 
     /**
+     * Soll die Zusammenfassung des Gedankengangs angefordert werden (`thinking = adaptive, display = summarized`)?
+     * Nur bei Claude-Modellen, die ihn sonst weglassen – und nur, wenn sie ohnehin nachdenken: Opus 4.7/4.8 denken
+     * ohne Angabe nicht nach, der Parameter würde es bei „Standard“ ([effort] = null) ungefragt einschalten.
+     */
+    fun requestsThinkingSummary(model: String, info: ModelInfo?, effort: String?): Boolean {
+        if (info?.supportsReasoning == false || effort == ReasoningEffort.NONE.apiValue) return false
+        val name = effectiveName(model, info)
+        return omitsThinkingByDefault(name) && (effort != null || thinksByDefault(name))
+    }
+
+    /**
+     * Denkt das Modell voraussichtlich nach, bevor es antwortet? Nur für Claude: dort kommt der Gedankengang erst
+     * blockweise oder gar nicht an, die Anzeige soll trotzdem sofort erscheinen.
+     */
+    fun expectsThinking(model: String, info: ModelInfo?, effort: String?): Boolean {
+        if (info?.supportsReasoning == false || effort == ReasoningEffort.NONE.apiValue) return false
+        val name = effectiveName(model, info)
+        if ("claude" !in name.lowercase()) return false
+        return if (effort == null) thinksByDefault(name) else !byName(name).isNullOrEmpty()
+    }
+
+    /**
+     * Name, der über modellspezifische Parameter entscheidet: das zugrunde liegende Modell, sofern seine Familie
+     * erkennbar ist. Der Alias zählt nur, wenn es fehlt oder nichts verrät (z. B. eine Bedrock-ARN).
+     */
+    private fun effectiveName(model: String, info: ModelInfo?): String =
+        info?.underlyingModel?.takeIf { byName(it) != null } ?: model
+
+    /** Claude ab Generation 5 (samt Fable, Mythos) denkt auch ohne `thinking`-Angabe nach. */
+    private fun thinksByDefault(name: String): Boolean =
+        omitsThinkingByDefault(name) && claudeMajor(name).let { it == null || it >= 5 }
+
+    private fun claudeMajor(name: String): Int? =
+        CLAUDE_FAMILY.find(name.lowercase().substringAfterLast('/'))?.groupValues?.get(2)?.toInt()
+
+    /**
      * Neuere Claude-Modelle (ab Opus 4.7, Generation 5, Fable, Mythos) übermitteln den Gedankengang nur auf Anfrage
      * (`thinking.display = "summarized"`); ohne sie kommen leere Thinking-Blöcke. Ältere Modelle senden die
      * Zusammenfassung von selbst bzw. kennen adaptives Thinking nicht – dort darf der Parameter nicht gesendet werden.
@@ -94,8 +130,8 @@ object ReasoningSupport {
         return major >= 5 || (m.groupValues[1] == "opus" && major == 4 && minor >= 7)
     }
 
-    /** `claude-opus-4-7`, `claude-sonnet-5.5`, `claude-haiku-5` – Minor-Version nur, wenn sie kein Datum ist. */
-    private val CLAUDE_FAMILY = Regex("""(opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2})(?!\d))?""")
+    /** `claude-opus-4-7`, `claude-sonnet-5.5`, `claude-haiku-5` – ein Datum (`claude-3-7-sonnet-20250219`) ist keine Version. */
+    private val CLAUDE_FAMILY = Regex("""(opus|sonnet|haiku)-(\d{1,2})(?!\d)(?:[-.](\d{1,2})(?!\d))?""")
     private val GPT5 = Regex("""gpt-5(?:\.(\d+))?""")
     private val O_SERIES = Regex("""(^|[^a-z0-9])o[134](-mini|-pro)?([^a-z0-9]|$)""")
     /** Claude-Modelle vor 3.7 haben kein Extended Thinking. */

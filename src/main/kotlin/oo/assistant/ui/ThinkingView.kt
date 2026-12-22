@@ -2,6 +2,7 @@ package oo.assistant.ui
 
 import com.intellij.icons.AllIcons
 import com.intellij.ide.ui.UISettings
+import com.intellij.openapi.project.Project
 import com.intellij.ui.ColorUtil
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.panels.HorizontalLayout
@@ -113,7 +114,12 @@ class ShimmerLabel(text: String) : JComponent() {
  * Modell nachdenkt mit Shimmer –, aufgeklappt der Gedankengang als Markdown in gedämpfter Farbe.
  * Der Inhalt entsteht erst beim ersten Aufklappen.
  */
-class ThinkingView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.cardBackground) {
+class ThinkingView(private val project: Project) :
+    RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.cardBackground), MessageSource {
+
+    /** Markierungen im Gedankengang gehören nicht zum Text der Antwort – Zeilenangaben wären irreführend. */
+    override val sourceText: String? get() = null
+
     private val chevron = JBLabel(AllIcons.General.ChevronRight)
     private val label = ShimmerLabel(TITLE)
     private val duration = plainLabel().apply { font = ChatTheme.smallFont(); foreground = ChatTheme.muted }
@@ -145,11 +151,10 @@ class ThinkingView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.ca
     /** Laufender Stream: Gedankengang bisher; [thinking] = das Modell denkt noch nach (Shimmer). */
     fun update(reasoning: String, thinking: Boolean) {
         isVisible = true
+        val changed = reasoning != text || (reasoning.isBlank() && thinking != label.active)
         label.active = thinking
-        if (reasoning != text) {
-            text = reasoning
-            pane?.let { render(it) }
-        }
+        text = reasoning
+        if (changed) pane?.let { render(it) }
     }
 
     /** Fertige Nachricht: Gedankengang und Dauer des Nachdenkens (null = unbekannt). */
@@ -160,16 +165,14 @@ class ThinkingView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.ca
     }
 
     /** Shimmer beenden (Lauf beendet oder abgebrochen). */
-    fun stop() {
-        label.active = false
-    }
+    fun stop() = update(text, thinking = false)
 
     val isThinking: Boolean get() = label.active
 
     internal fun toggle() {
         expanded = !expanded
         if (expanded && pane == null) {
-            pane = WrappingHtmlPane().also {
+            pane = WrappingHtmlPane { FileLinks.open(project, it) }.also {
                 render(it)
                 body.add(it, BorderLayout.CENTER)
             }
@@ -185,7 +188,7 @@ class ThinkingView : RoundedPanel(StackLayout(0), ChatTheme.RADIUS, ChatTheme.ca
     private fun render(pane: WrappingHtmlPane) {
         val color = ColorUtil.toHtmlColor(ChatTheme.muted)
         val html = if (text.isBlank()) {
-            MarkdownHtml.plain("Das Modell hat seinen Gedankengang nicht übermittelt.")
+            MarkdownHtml.plain(if (isThinking) "Noch kein Gedankengang übermittelt …" else "Das Modell hat seinen Gedankengang nicht übermittelt.")
         } else {
             MarkdownHtml.toHtml(text)
         }

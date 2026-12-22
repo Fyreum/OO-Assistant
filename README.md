@@ -56,8 +56,10 @@ Der vollständige Entwurf steht in [PLAN.md](PLAN.md).
 - **Thinking:** Den Gedankengang des Modells (`reasoning_content` bzw. Claude-Thinking-Blöcke) zeigt der Chat als
   einklappbaren Abschnitt „Thinking“ über der Antwort – während das Modell nachdenkt mit Shimmer-Animation, danach mit
   Dauer. Claude ab Opus 4.7 bzw. Generation 5 sendet den Text nur auf Anfrage: dafür wird `thinking.display =
-  "summarized"` mitgeschickt (Einstellung „Anthropic: Gedankengang (Thinking) anfordern“, Standard an). Der
-  Gedankengang wird nur angezeigt, nie erneut an das Modell gesendet.
+  "summarized"` mitgeschickt (Einstellung „Anthropic: Gedankengang (Thinking) anfordern“, Standard an). Opus 4.7/4.8
+  denken nur mit gewählter Reasoning-Stufe nach; bei „Standard“ bleibt die Anfrage dort unverändert. Bei Antworten,
+  die nur aus Tool-Aufrufen bestehen, steht der Gedankengang als Zeile in der Tool-Karte. Er wird nur angezeigt, nie
+  erneut an das Modell gesendet.
 - **Modellkosten:** In der Modellauswahl steht rechts bei jedem Modell ein Geld-Icon – grün, orange oder rot je nach
   Preis pro 1 Mio. Ausgabe-Tokens laut LiteLLM (`output_cost_per_token`; ohne Preisangabe nach Modellfamilie, grau =
   unbekannt). Schwellwerte unter *Einstellungen › Modellkosten* (Standard: orange ab 8 $, rot ab 18 $ – Haiku grün,

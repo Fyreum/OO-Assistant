@@ -48,11 +48,12 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
 
     /**
      * Streamt eine Chat-Completion. [onTextDelta] und [onReasoningDelta] (Gedankengang des Modells) werden im
-     * IO-Thread aufgerufen.
+     * IO-Thread aufgerufen, [onActivity] jeweils davor (je Anfrageversuch und Datenpaket, auch ohne Text).
      */
     suspend fun streamChat(
         body: JsonObject,
         onReasoningDelta: (String) -> Unit = {},
+        onActivity: (StreamActivity) -> Unit = {},
         onTextDelta: (String) -> Unit = {},
     ): CompletionResult = withContext(Dispatchers.IO) {
         val streamingBody = JsonObject(body + mapOf(
@@ -65,6 +66,7 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
             attempt++
             val accumulator = StreamAccumulator()
             var receivedData = false
+            onActivity(StreamActivity.REQUEST)
             try {
                 val response = send(post("/chat/completions", streamingBody.toString()))
                 if (response.statusCode() !in 200..299) {
@@ -73,6 +75,14 @@ class LiteLlmClient(private val connection: LiteLlmConnection) {
                 }
                 readLines(response.body(), idle) { line ->
                     val delta = accumulator.acceptLine(line)
+                    if (line.startsWith("data:")) {
+                        val thinking = accumulator.lastWasThinking
+                        val toolCall = accumulator.lastWasToolCall
+                        if (thinking) onActivity(StreamActivity.THINKING)
+                        if (delta != null) onActivity(StreamActivity.TEXT)
+                        if (toolCall) onActivity(StreamActivity.TOOL_CALL)
+                        if (!thinking && !toolCall && delta == null) onActivity(StreamActivity.CHUNK)
+                    }
                     accumulator.lastReasoningDelta?.let {
                         receivedData = true
                         onReasoningDelta(it)

@@ -1,6 +1,7 @@
 package oo.assistant.llm
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -153,6 +154,30 @@ class StreamAccumulatorTest {
         assertEquals("Erst lesen.", r.thinkingBlocks.single().thinking)
         assertEquals("Fertig", r.content)
         assertTrue(r.thought)
+    }
+
+    @Test
+    fun `separate thinking blocks are separated by a blank line`() {
+        val acc = StreamAccumulator()
+        val deltas = StringBuilder()
+        fun accept(delta: String) {
+            acc.acceptLine("""data: {"choices":[{"delta":$delta}]}""")
+            acc.lastReasoningDelta?.let { deltas.append(it) }
+        }
+        accept("""{"reasoning_content":"Check ","thinking_blocks":[{"type":"thinking","thinking":"Check "}]}""")
+        accept("""{"reasoning_content":"the config.","thinking_blocks":[{"type":"thinking","thinking":"the config."}]}""")
+        accept("""{"thinking_blocks":[{"type":"thinking","thinking":"","signature":"a"}]}""")
+        assertTrue(acc.lastWasThinking)
+        accept("""{"content":"Text"}""")
+        assertFalse(acc.lastWasThinking)
+        accept("""{"thinking_blocks":[{"type":"thinking","thinking":"## Plan","signature":"b"}]}""")
+        accept("""{"tool_calls":[{"index":0,"id":"c","function":{"name":"read_file","arguments":"{}"}}]}""")
+        assertTrue(acc.lastWasToolCall)
+        val r = acc.result()
+        assertEquals("Check the config.\n\n## Plan", r.reasoning)
+        assertEquals(r.reasoning, deltas.toString())
+        // Die zurückgesendeten Blöcke bleiben unverändert
+        assertEquals(listOf("Check the config.", "## Plan"), r.thinkingBlocks.map { it.thinking })
     }
 
     @Test

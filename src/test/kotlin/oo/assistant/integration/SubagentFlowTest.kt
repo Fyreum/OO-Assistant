@@ -36,6 +36,7 @@ import oo.assistant.chat.Role
 import oo.assistant.chat.UserQuestion
 import oo.assistant.llm.LiteLlmClient
 import oo.assistant.llm.StreamAccumulator
+import oo.assistant.llm.ThinkingPhase
 import oo.assistant.settings.AssistantSettings
 import oo.assistant.settings.LiteLlmConnection
 import oo.assistant.tools.ReadCache
@@ -69,6 +70,9 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
     /** Orchestrator-Szenario: der Orchestrator verteilt Umsetzungen statt Untersuchungen. */
     @Volatile
     private var orchestrate = false
+    /** Der Orchestrator denkt nach (ohne Text), ruft ein lesendes Tool auf und antwortet danach. */
+    @Volatile
+    private var think = false
     /** Je Sub-Agent-Anfrage: Titel, Beginn, Ende (ns). */
     private val timings = CopyOnWriteArrayList<Triple<String, Long, Long>>()
 
@@ -267,6 +271,37 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
         assertTrue(requests.none { isSubagent(it) })
     }
 
+    /** `thinking` geht nur mit, wenn das Modell ohnehin nachdenkt; Tool-Aufrufe beenden die Thinking-Anzeige. */
+    fun testThinkingRequestAndPhases() = runBlocking {
+        think = true
+        suspend fun run(model: String): RecordingHost {
+            requests.clear()
+            val conv = conversation(ChatMode.ASK)
+            val host = RecordingHost(conv)
+            AgentRunner(project, conv, ChatMode.ASK, model, ReadCache(), host, RunOptions(clientFactory = ::client)).run()
+            assertEquals("Fertig", conv.messages.last().content)
+            assertEquals(2, requests.size)
+            assertNotNull(conv.messages.first { it.role == Role.ASSISTANT }.reasoningMs)
+            assertNull(conv.messages.last().reasoningMs)
+            return host
+        }
+
+        val host = run("claude-opus-5-6")
+        for (r in requests) {
+            assertEquals("summarized", r["thinking"]!!.jsonObject["display"]!!.jsonPrimitive.content)
+        }
+        assertTrue(host.events.filterIsInstance<AgentEvent.StreamStarted>().all { it.thinkingExpected })
+        // Erste Antwort: nachgedacht, dann Tool-Aufruf; zweite Antwort: Text ohne Gedankengang
+        val phases = host.events.filterIsInstance<AgentEvent.StreamDelta>().map { it.thinking }
+        assertEquals(ThinkingPhase.DONE, phases.first())
+        assertEquals(ThinkingPhase.NONE, phases.last())
+
+        // „Standard“ schaltet das Nachdenken bei Opus 4.8 nicht ein
+        val plain = run("claude-opus-4-8")
+        assertTrue(requests.none { "thinking" in it })
+        assertTrue(plain.events.filterIsInstance<AgentEvent.StreamStarted>().none { it.thinkingExpected })
+    }
+
     // ------------------------------------------------------------------ Fake-Server
 
     private fun respond(exchange: HttpExchange) {
@@ -287,6 +322,13 @@ class SubagentFlowTest : HeavyPlatformTestCase() {
 
     private fun orchestratorAnswer(body: JsonObject): List<String> {
         val messages = body["messages"]!!.jsonArray
+        if (think) {
+            if (messages.any { it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "tool" }) {
+                return listOf(textChunk("Fertig"), finish("stop"))
+            }
+            val signature = """{"choices":[{"index":0,"delta":{"thinking_blocks":[{"type":"thinking","thinking":"","signature":"s"}]}}]}"""
+            return listOf(signature, toolCallChunk("call_read", "get_open_editors", "{}"), finish("tool_calls"))
+        }
         if (orchestrate) {
             if (messages.any { it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "tool" }) {
                 return listOf(textChunk("Fertig umgesetzt"), finish("stop"))

@@ -86,7 +86,7 @@ class ChatPerfTest : HeavyPlatformTestCase() {
             // Live: ein Sub-Agent streamt in seinen aufgeklappten Verlauf
             val subagents = findAll(messages, SubagentsView::class.java).last()
             val transcript = findAll(subagents, TranscriptView::class.java).first()
-            subagents.onSubagentEvent(0, AgentEvent.StreamStarted)
+            subagents.onSubagentEvent(0, AgentEvent.StreamStarted())
             val text = report(10)
             t = System.nanoTime()
             repeat(100) { i ->

@@ -16,6 +16,7 @@ import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.Role
 import oo.assistant.chat.SubagentTranscript
 import oo.assistant.llm.StreamAccumulator
+import oo.assistant.llm.ThinkingPhase
 import oo.assistant.llm.ToolCall
 import oo.assistant.tools.AgentTool
 import oo.assistant.tools.RunSubagentsTool
@@ -90,6 +91,7 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
     private var streaming: AssistantMessageView? = null
     private var pendingText: String? = null
     private var pendingReasoning: String = ""
+    private var pendingThinking = ThinkingPhase.NONE
     private val owners = HashMap<String, ToolGroupView>()
 
     /** Ansichten erzeugt; vorher landen alle Änderungen in [deferred]. */
@@ -120,31 +122,38 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
         if (built) op() else deferred += op
     }
 
-    fun streamStarted() = whenBuilt {
+    fun streamStarted(thinkingExpected: Boolean = false) = whenBuilt {
         // Wiederholte Anfrage (z. B. nach Komprimierung): leere Ansicht des Fehlversuchs entfernen
         streaming?.let { if (!hasPending()) remove(it) }
         pendingText = null
         pendingReasoning = ""
-        streaming = AssistantMessageView(project, compact = true).also { add(it) }
+        pendingThinking = ThinkingPhase.NONE
+        streaming = AssistantMessageView(project, compact = true).also {
+            add(it)
+            if (thinkingExpected) it.setReasoning("", ThinkingPhase.RUNNING)
+        }
         changed()
     }
 
-    fun streamDelta(text: String, reasoning: String = "") {
+    fun streamDelta(text: String, reasoning: String = "", thinking: ThinkingPhase = ThinkingPhase.NONE) {
         if (!built) {
             // Nur den neuesten Stand merken (jedes Delta enthält den ganzen bisherigen Text)
-            (deferred.lastOrNull() as? DeltaOp)?.let { it.text = text; it.reasoning = reasoning } ?: deferred.add(DeltaOp(text, reasoning))
+            val op = DeltaOp(text, reasoning, thinking)
+            if (deferred.lastOrNull() is DeltaOp) deferred[deferred.lastIndex] = op else deferred += op
             return
         }
         pendingText = text
         pendingReasoning = reasoning
+        pendingThinking = thinking
         // Eingeklappt: erst beim Aufklappen (bzw. mit der fertigen Nachricht) rendern
         if (isShowing && !flushTimer.isRunning) flushTimer.start()
     }
 
-    private inner class DeltaOp(var text: String, var reasoning: String) : () -> Unit {
+    private inner class DeltaOp(val text: String, val reasoning: String, val thinking: ThinkingPhase) : () -> Unit {
         override fun invoke() {
             pendingText = text
             pendingReasoning = reasoning
+            pendingThinking = thinking
         }
     }
 
@@ -157,7 +166,7 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
         val view = streaming ?: return
         val start = System.nanoTime()
         view.setMarkdown(text)
-        view.setReasoning(pendingReasoning)
+        view.setReasoning(pendingReasoning, pendingThinking)
         flushTimer.initialDelay = adaptiveDelay(start, FLUSH_MS)
         changed()
     }
@@ -182,7 +191,7 @@ class TranscriptView(private val project: Project, private val presenter: ToolPr
                 pendingText = null
                 pendingReasoning = ""
                 view.finish(msg)
-                if (msg.content.isNullOrBlank() && !msg.hasThinking) remove(view)
+                foldToolOnlyReply(project, view, msg, grouped = true)
                 for (call in msg.toolCalls) {
                     // Aufeinanderfolgende Tool-Aufrufe (auch über mehrere Antworten ohne Text) landen in einer Karte
                     val group = (components.lastOrNull { it.isVisible } as? ToolGroupView) ?: ToolGroupView().also { add(it) }
@@ -452,8 +461,8 @@ class SubagentsView(
     fun onSubagentEvent(index: Int, event: AgentEvent) {
         val transcript = run(index).transcript
         when (event) {
-            AgentEvent.StreamStarted -> transcript.streamStarted()
-            is AgentEvent.StreamDelta -> transcript.streamDelta(event.fullText, event.reasoning)
+            is AgentEvent.StreamStarted -> transcript.streamStarted(event.thinkingExpected)
+            is AgentEvent.StreamDelta -> transcript.streamDelta(event.fullText, event.reasoning, event.thinking)
             is AgentEvent.MessageAdded -> transcript.add(event.message, live = true)
             is AgentEvent.ToolFinished -> transcript.setToolResult(event.call.id, event.result)
             else -> {}

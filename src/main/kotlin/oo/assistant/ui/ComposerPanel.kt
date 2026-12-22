@@ -112,7 +112,8 @@ class ComposerPanel(
 
     private fun costTier(model: String): oo.assistant.llm.CostTier? {
         val s = oo.assistant.settings.AssistantSettings.get()
-        return oo.assistant.llm.ModelCosts.tier(model, oo.assistant.llm.ModelCatalog.get().info(model), s.costMediumFrom.toDouble(), s.costHighFrom.toDouble())
+        val costs = oo.assistant.llm.ModelCosts
+        return costs.tier(model, oo.assistant.llm.ModelCatalog.get().info(model), costs.threshold(s.costMediumFrom), costs.threshold(s.costHighFrom))
     }
 
     private fun costTooltip(model: String): String {

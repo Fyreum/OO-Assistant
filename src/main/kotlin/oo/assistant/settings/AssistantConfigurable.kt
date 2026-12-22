@@ -83,7 +83,7 @@ class AssistantConfigurable : BoundConfigurable("OO Assistant") {
                 row {
                     checkBox("Anthropic: Gedankengang (Thinking) anfordern").bindSelected(s::requestThinkingSummary)
                         .comment("Claude ab Opus 4.7 bzw. Generation 5 sendet den Gedankengang nur auf Anfrage " +
-                            "(<code>thinking.display = summarized</code>). Ausschalten, falls der Proxy den Parameter ablehnt.")
+                            "(<code>thinking.display = summarized</code>); Opus 4.7/4.8 denken nur mit gewählter Reasoning-Stufe nach. Ausschalten, falls der Proxy den Parameter ablehnt.")
                 }
             }
             group("Modellkosten") {
@@ -95,11 +95,11 @@ class AssistantConfigurable : BoundConfigurable("OO Assistant") {
                 lateinit var highSpinner: javax.swing.JSpinner
                 row("Orange ab (USD / 1 Mio.):") {
                     mediumSpinner = spinner(0.0..10_000.0, 0.5)
-                        .bindValue({ s.costMediumFrom.toDouble() }, { s.costMediumFrom = it.toFloat() }).component
+                        .bindValue({ oo.assistant.llm.ModelCosts.threshold(s.costMediumFrom) }, { s.costMediumFrom = it.toFloat() }).component
                 }
                 row("Rot ab (USD / 1 Mio.):") {
                     highSpinner = spinner(0.0..10_000.0, 0.5)
-                        .bindValue({ s.costHighFrom.toDouble() }, { s.costHighFrom = it.toFloat() })
+                        .bindValue({ oo.assistant.llm.ModelCosts.threshold(s.costHighFrom) }, { s.costHighFrom = it.toFloat() })
                         .validationOnApply {
                             if ((it.value as Number).toDouble() < (mediumSpinner.value as Number).toDouble()) error("Muss mindestens so hoch sein wie die Schwelle für Orange.") else null
                         }.component

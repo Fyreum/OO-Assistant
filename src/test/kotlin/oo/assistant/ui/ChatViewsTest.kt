@@ -5,6 +5,7 @@ import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.UIUtil
 import oo.assistant.chat.ChatMessage
 import oo.assistant.chat.Role
+import oo.assistant.llm.ThinkingPhase
 import oo.assistant.llm.ToolCall
 import oo.assistant.tools.ToolResult
 import java.awt.Dimension
@@ -44,7 +45,7 @@ class ChatViewsTest : BasePlatformTestCase() {
     fun testThinkingSectionInAssistantMessage() {
         val view = AssistantMessageView(project)
         assertFalse(view.isVisible)
-        view.setReasoning("Erst die Datei lesen")
+        view.setReasoning("Erst die Datei lesen", ThinkingPhase.RUNNING)
         assertTrue(view.isVisible)
         val thinking = UIUtil.findComponentOfType(view, ThinkingView::class.java)!!
         assertTrue(thinking.isThinking)
@@ -66,6 +67,49 @@ class ChatViewsTest : BasePlatformTestCase() {
         plain.finish(oo.assistant.chat.ChatMessage(oo.assistant.chat.Role.ASSISTANT, content = "Nur Text"))
         assertFalse(plain.hasThinking)
         assertNull(UIUtil.findComponentOfType(plain, ThinkingView::class.java))
+    }
+
+    /** Erwartetes Nachdenken: sofort sichtbar, endet mit dem Tool-Aufruf und verschwindet ohne Gedankengang wieder. */
+    fun testExpectedThinkingIsShownBeforeAnyText() {
+        val view = AssistantMessageView(project)
+        view.setReasoning("", ThinkingPhase.RUNNING)
+        assertTrue(view.isVisible)
+        val thinking = UIUtil.findComponentOfType(view, ThinkingView::class.java)!!
+        assertTrue(thinking.isThinking)
+        view.setReasoning("", ThinkingPhase.DONE)
+        assertFalse(thinking.isThinking)
+        assertTrue(view.hasThinking)
+        view.setReasoning("", ThinkingPhase.NONE)
+        assertFalse(view.isVisible)
+        // Markierungen im Gedankengang bekommen keine Zeilen der Antwort
+        assertNull(thinking.sourceText)
+    }
+
+    /** Tool-Aufrufe über mehrere Antworten ohne Text bleiben eine Karte; ihr Gedankengang wird darin zur Zeile. */
+    fun testThinkingBetweenToolCallsStaysInOneGroup() {
+        val view = TranscriptView(project, ToolPresenter(project))
+        view.ensureBuilt()
+        fun step(id: String, reasoning: String?) = view.add(
+            ChatMessage(Role.ASSISTANT, content = "", reasoning = reasoning, reasoningMs = 1_000, toolCalls = listOf(ToolCall(id, "read_file", "{}"))),
+            live = true,
+        )
+        step("a", "Erst lesen")
+        step("b", "Dann weiter")
+        view.streamStarted(thinkingExpected = true)
+        step("c", null)
+        // Gedankengang des ersten Schritts, danach eine Karte für alle Aufrufe
+        assertEquals(2, view.componentCount)
+        val group = view.getComponent(1) as ToolGroupView
+        assertTrue(listOf("a", "b", "c").all { group.owns(it) })
+        group.toggleExpanded()
+        assertEquals(3, rows(group).size)
+        assertEquals(1, UIUtil.findComponentsOfType(group, ThinkingView::class.java).size)
+        // Neue Zeilen in der aufgeklappten Karte, vorhandene nicht doppelt
+        step("d", "Und noch einer")
+        group.toggleExpanded()
+        group.toggleExpanded()
+        assertEquals(4, rows(group).size)
+        assertEquals(2, UIUtil.findComponentsOfType(group, ThinkingView::class.java).size)
     }
 
     fun testHtmlUsesSharedStyleSheet() {

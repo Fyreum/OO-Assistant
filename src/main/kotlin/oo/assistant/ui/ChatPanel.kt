@@ -48,6 +48,7 @@ import oo.assistant.tools.AskUserTool
 import oo.assistant.tools.RunSubagentsTool
 import oo.assistant.llm.ModelCatalog
 import oo.assistant.llm.ReasoningSupport
+import oo.assistant.llm.ThinkingPhase
 import oo.assistant.sandbox.ProjectSandbox
 import oo.assistant.settings.AssistantSettings
 import oo.assistant.settings.AssistantSettingsListener
@@ -175,6 +176,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private var pendingStreamText: String? = null
     /** Gedankengang der laufenden Antwort (leer = keiner). */
     private var pendingReasoning: String = ""
+    private var pendingThinking = ThinkingPhase.NONE
     private val toolOwners = HashMap<String, ToolGroupView>()
     /** `run_subagents`-Aufrufe (Call-ID → Ansicht mit den Verläufen der Sub-Agenten). */
     private val subagentViews = HashMap<String, SubagentsView>()
@@ -794,7 +796,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 }
                 view.finish(msg)
                 if (!msg.content.isNullOrBlank()) assistantViews[index] = view
-                else if (!msg.hasThinking) view.parent?.remove(view)
+                foldToolOnlyReply(project, view, msg, grouped = msg.toolCalls.firstOrNull()?.name !in UNGROUPED_TOOLS)
                 for (call in msg.toolCalls) {
                     toolCallStarts[call.id] = msg.createdAt
                     // Rückfragen stehen einzeln im Verlauf (mit Antworten), alles andere wird gruppiert
@@ -902,12 +904,14 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
                 // Eigene Nachricht: immer ans Ende springen und wieder mitscrollen
                 scrollToBottom(force = event.message.role == Role.USER)
             }
-            AgentEvent.StreamStarted -> {
+            is AgentEvent.StreamStarted -> {
                 // Wiederholte Anfrage (z. B. nach Komprimierung): leere Ansicht des Fehlversuchs entfernen
                 streamingView?.let { if (!hasPendingStream()) messages.remove(it) }
                 pendingStreamText = null
                 pendingReasoning = ""
+                pendingThinking = ThinkingPhase.NONE
                 val view = AssistantMessageView(project, { implementPlan() }, { ReportExport.save(project, it) })
+                if (event.thinkingExpected) view.setReasoning("", ThinkingPhase.RUNNING)
                 streamingView = view
                 messages.add(view)
                 messages.revalidate()
@@ -916,6 +920,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
             is AgentEvent.StreamDelta -> {
                 pendingStreamText = event.fullText
                 pendingReasoning = event.reasoning
+                pendingThinking = event.thinking
                 if (!streamTimer.isRunning) streamTimer.start()
             }
             is AgentEvent.ToolStarted -> {}
@@ -976,7 +981,7 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         val view = streamingView ?: return
         val start = System.nanoTime()
         view.setMarkdown(text)
-        view.setReasoning(pendingReasoning)
+        view.setReasoning(pendingReasoning, pendingThinking)
         // Lange Antworten kosten je Aktualisierung mehr: seltener aktualisieren, damit der EDT (Scrollen) frei bleibt
         streamTimer.initialDelay = adaptiveDelay(start, STREAM_MS)
         messages.revalidate()
@@ -1089,6 +1094,9 @@ class ChatPanel(private val project: Project, parent: Disposable) : JPanel(Borde
     private companion object {
         /** Mindestabstand der Aktualisierungen einer gestreamten Antwort. */
         const val STREAM_MS = 70
+
+        /** Aufrufe mit eigener Ansicht statt einer Zeile in der Tool-Karte. */
+        val UNGROUPED_TOOLS = setOf(AskUserTool.NAME, RunSubagentsTool.NAME)
 
         /** Text des „Weiter“-Buttons unter Hinweisen zu unterbrochenen Läufen. */
         const val CONTINUE_TEXT = "Weiter"
